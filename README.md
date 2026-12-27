@@ -7,8 +7,12 @@ A retrieval-augmented helpdesk that answers questions about college policies
 official handbook and circulars. A four-agent pipeline — **query → policy → review →
 verification** — retrieves evidence, drafts an answer, and independently verifies every
 claim and citation against the retrieved sources. Unsupported claims are removed or the
-answer is replaced with a safe fallback; conflicting policies are escalated for human
-review.
+answer is replaced with a safe fallback. When verification hits an evidence gap, retrieval
+is expanded once using the unsupported claim terms and the answer is re-verified before
+falling back. Conflicts between documents are resolved by effective/publication date
+(newer document supersedes older); only unresolved conflicts are escalated for human
+review. The deterministic fallback verifier combines stemmed lexical overlap with local
+sentence-embedding similarity plus exact numeric and negation/polarity checks.
 
 ## Quick start
 
@@ -37,8 +41,9 @@ secrets are exposed as environment variables, so `app/core/config.py` reads eith
 | `LLM_PROVIDER` | `demo` \| `openai` \| `google` \| `groq` \| `ollama` — `demo` needs no key |
 | `GROQ_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` | provider credentials |
 | `EMBEDDING_PROVIDER` | `sentence-transformers` (default, local) or `openai` |
-| `RETRIEVAL_K`, `CHUNK_SIZE`, `CHUNK_OVERLAP` | retrieval tuning |
+| `RETRIEVAL_K`, `RETRIEVAL_TOP_K`, `CHUNK_SIZE`, `CHUNK_OVERLAP` | retrieval tuning |
 | `MAX_VERIFICATION_ATTEMPTS` | correction rounds before the safe fallback (default `2`) |
+| `MAX_RETRIEVAL_RETRIES` | expanded-retrieval retries on verification gaps (default `1`) |
 
 ## Layout
 

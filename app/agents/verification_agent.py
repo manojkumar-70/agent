@@ -15,9 +15,19 @@ from typing import Any, Optional
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from app.agents.policy_agent import _detect_conflicts
+from app.agents.policy_agent import (
+    _detect_conflicts,
+    _to_document_chunk,
+    retrieve_queries,
+)
 from app.agents.review_agent import _escalation_targets
-from app.core.config import MAX_VERIFICATION_ATTEMPTS
+from app.core.config import (
+    MAX_RETRIEVAL_RETRIES,
+    MAX_VERIFICATION_ATTEMPTS,
+    RETRIEVAL_K,
+    RETRIEVAL_TOP_K,
+)
+from app.core.document_processor import infer_date_from_name
 from app.core.llm_provider import get_llm
 from app.core.models import (
     CitationCheck,
@@ -61,7 +71,9 @@ Rules:
 - Numbers, percentages, fees, dates and amounts in a claim must appear in the passages.
 - If a claim is not fully supported by the passages, set supported to false.
 - Only list a document/page that actually appears in the passages; never invent one.
-- If passages contradict each other, list the contradiction in "conflicts".
+- If passages contradict each other, check their effective/publication dates. A later
+  dated document supersedes an older one; do NOT report a dated supersession as an
+  unresolved conflict. List only contradictions that remain unresolved in "conflicts".
 """
 
 _STOPWORDS = {
@@ -75,18 +87,65 @@ _STOPWORDS = {
 }
 
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+")
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:[.,]\d+)?%?")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9])\d+(?:[.,]\d+)*(?![A-Za-z0-9])")
 _PAGE_RE = re.compile(r"[,\s(]*\b(?:p\.?|page)\s*(\d+)\b\)?", re.IGNORECASE)
+_NEG_RE = re.compile(
+    r"\b(?:not|no|never|without|prohibited|forbidden|ineligible|disallowed|barred|"
+    r"cannot|can't|cant|won't|wont|don't|dont|doesn't|doesnt|isn't|isnt|aren't|arent|"
+    r"wasn't|wasnt|weren't|werent|shouldn't|shouldnt|mustn't|mustnt)\b",
+    re.IGNORECASE,
+)
 
 
 # ─── Text helpers ─────────────────────────────────────────────────────────────
 
+def _normalize_text(text: str) -> str:
+    """Normalize unicode spaces/quotes and punctuation from LLM/PDF output."""
+    text = (text or "")
+    for ch in ("\u00a0", "\u202f", "\u2009", "\u2007"):
+        text = text.replace(ch, " ")
+    return (text.replace("\u2019", "'").replace("\u2018", "'")
+                .replace("\u201c", '"').replace("\u201d", '"')
+                .replace("\u2013", "-").replace("\u2014", "-"))
+
+
 def _norm_tokens(text: str) -> list[str]:
-    return re.findall(r"[a-z0-9]+", text.lower())
+    return re.findall(r"[a-z0-9]+", _normalize_text(text).lower())
 
 
-def _content_tokens(text: str) -> list[str]:
-    return [t for t in _norm_tokens(text) if len(t) >= 3 and t not in _STOPWORDS]
+def _stem(token: str) -> str:
+    """Lightweight morphological stemmer so plurals/verbs match their roots."""
+    w = token.lower()
+    if not w.isalpha() or len(w) <= 3:
+        return w
+    if w.endswith("'s"):
+        w = w[:-2]
+    if w.endswith("sses") and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("ies") and len(w) > 4:
+        w = w[:-3] + "y"
+    elif w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    if w.endswith("ing") and len(w) > 5:
+        w = w[:-3]
+    elif w.endswith("ed") and len(w) > 4:
+        w = w[:-2]
+    elif w.endswith("ly") and len(w) > 5:
+        w = w[:-2]
+    if len(w) > 4 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
+
+def _stemmed_tokens(text: str) -> list[str]:
+    out: list[str] = []
+    for raw in re.findall(r"[a-z0-9]+", _normalize_text(text).lower()):
+        if raw.isdigit() or len(raw) < 3 or raw in _STOPWORDS:
+            continue
+        stem = _stem(raw)
+        if len(stem) >= 3 and stem not in _STOPWORDS:
+            out.append(stem)
+    return out
 
 
 def _claim_in_answer(claim: str, answer: str) -> bool:
@@ -100,13 +159,58 @@ def _claim_in_answer(claim: str, answer: str) -> bool:
 
 
 def _numbers_in(text: str) -> list[str]:
-    return [n.replace(",", "") for n in _NUMBER_RE.findall(text or "")]
+    return [m.group(0).replace(",", "") for m in _NUMBER_RE.finditer(_normalize_text(text))]
 
 
-def _numbers_present(claim_numbers: list[str], chunk_text: str) -> bool:
-    flat = chunk_text.replace(",", "")
-    tokens = set(re.findall(r"\d+(?:\.\d+)?%?", flat))
-    return all(n.rstrip("%") in {t.rstrip("%") for t in tokens} or n in flat for n in claim_numbers)
+def _chunk_allowed_numbers(chunk: DocumentChunk) -> set[str]:
+    """Numbers a claim may cite from a chunk: its text, name and dates."""
+    allowed = set(_numbers_in(chunk.text or ""))
+    allowed |= set(_numbers_in(chunk.doc_name or ""))
+    allowed |= set(_numbers_in(f"{chunk.pub_date or ''} {chunk.effective_date or ''}"))
+    return allowed
+
+
+def _doc_metadata_numbers(chunks: list[DocumentChunk]) -> set[str]:
+    """Numbers that merely identify a source document (years in filenames/dates)."""
+    meta: set[str] = set()
+    for c in chunks:
+        meta |= set(_numbers_in(c.doc_name or ""))
+        meta |= set(_numbers_in(f"{c.pub_date or ''} {c.effective_date or ''}"))
+    return meta
+
+
+def _has_negation(text: str) -> bool:
+    return bool(_NEG_RE.search(_normalize_text(text)))
+
+
+def _semantic_scores(claim: str, passages: list[str]) -> Optional[list[float]]:
+    """Cosine similarity between a claim and passages using local embeddings.
+
+    Returns None when embeddings are unavailable; callers then use lexical checks.
+    """
+    if not passages:
+        return []
+    try:
+        from app.core.document_processor import embed_texts
+        vectors = embed_texts([claim] + list(passages))
+    except Exception as e:
+        logger.warning("Semantic similarity unavailable (%s); using lexical checks.", e)
+        return None
+    if len(vectors) != len(passages) + 1:
+        return None
+    q = vectors[0]
+    q_norm = sum(x * x for x in q) ** 0.5
+    if not q_norm:
+        return None
+    scores: list[float] = []
+    for v in vectors[1:]:
+        v_norm = sum(x * x for x in v) ** 0.5
+        if not v_norm:
+            scores.append(0.0)
+            continue
+        dot = sum(a * b for a, b in zip(q, v))
+        scores.append(max(0.0, min(1.0, dot / (q_norm * v_norm))))
+    return scores
 
 
 # ─── Citation verification ────────────────────────────────────────────────────
@@ -167,16 +271,27 @@ def _llm_verify(
     llm: Any,
     answer: str,
     chunks: list[DocumentChunk],
+    resolved_conflicts: Optional[list[str]] = None,
 ) -> Optional[tuple[list[ClaimResult], list[str]]]:
     if llm is None or not (answer or "").strip():
         return None
     passages = []
     for i, c in enumerate(chunks, 1):
         page = f" p.{c.page}" if c.page is not None else ""
-        passages.append(f"[Passage {i}: {c.doc_name}{page}]\n{c.text}")
+        date = c.effective_date or c.pub_date or infer_date_from_name(c.doc_name)
+        date_part = f" ({date})" if date else ""
+        passages.append(f"[Passage {i}: {c.doc_name}{page}{date_part}]\n{c.text}")
+    resolved_note = ""
+    if resolved_conflicts:
+        resolved_note = (
+            "\n\nResolved conflicts (newer effective/publication date governs; "
+            "do NOT report these as unresolved conflicts):\n"
+            + "\n".join(f"- {r}" for r in resolved_conflicts)
+        )
     user = (
         f"Candidate answer:\n{answer}\n\n"
         f"Evidence passages:\n\n" + "\n\n".join(passages)
+        + resolved_note
     )
     try:
         resp = llm.invoke([
@@ -229,52 +344,121 @@ def _llm_verify(
 
 
 def _heuristic_claims(answer: str, chunks: list[DocumentChunk]) -> list[ClaimResult]:
-    """Deterministic verification used when the LLM is unavailable/malformed."""
-    claims: list[ClaimResult] = []
-    chunk_words = [(c, set(_norm_tokens(c.text or ""))) for c in chunks]
-    union_words: set[str] = set()
-    for _, words in chunk_words:
-        union_words |= words
+    """Deterministic verification when the LLM is unavailable/malformed.
 
-    for raw_sentence in _SENT_SPLIT.split((answer or "").strip()):
+    Combines stemmed lexical coverage with local sentence-embedding similarity,
+    then applies exact numeric and sentence-level negation/polarity checks.
+    """
+    claims: list[ClaimResult] = []
+    units: list[dict[str, Any]] = []
+    for chunk in chunks:
+        text = _normalize_text(chunk.text or "")
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+|\n+", text) if p.strip()]
+        if not parts and text.strip():
+            parts = [text.strip()]
+        for part in parts:
+            units.append({
+                "chunk": chunk,
+                "text": part,
+                "stems": set(_stemmed_tokens(part)),
+                "numbers": set(_numbers_in(part)),
+                "neg": _has_negation(part),
+            })
+
+    metadata_numbers = _doc_metadata_numbers(chunks)
+    for raw_sentence in _SENT_SPLIT.split(_normalize_text(answer).strip()):
         sentence = re.sub(r"^[\s>*\-•\d.)]+", "", raw_sentence).strip()
         if len(sentence) < 18 or sentence.endswith("?"):
             continue
-        content = _content_tokens(sentence)
-        if not content:
+        content = set(_stemmed_tokens(sentence))
+        # Years that only identify a cited document (e.g. "Circular_2025.pdf")
+        # are not factual numeric claims about policy values.
+        numbers = set(_numbers_in(sentence)) - metadata_numbers
+        if not content and not numbers:
             continue
-        numbers = _numbers_in(sentence)
 
-        unique = set(content)
-        union_overlap = sum(1 for t in unique if t in union_words) / len(unique)
-        numeric_chunks = [c for c, _ in chunk_words if _numbers_present(numbers, c.text or "")]
-        numeric_ok = bool(numeric_chunks)  # always true when there are no numbers
+        candidates = units
+        if numbers:
+            candidates = [u for u in units if numbers.issubset(u["numbers"])]
+        if not candidates:
+            claims.append(ClaimResult(
+                claim=sentence,
+                supported=False,
+                reason="Numeric value in claim is not present in the retrieved passages.",
+            ))
+            continue
 
-        # Evidence chunk: prefer a chunk that contains the claim's numbers,
-        # then the highest lexical overlap — used for doc name + page citation.
-        candidates = [cw for cw in chunk_words if cw[0] in numeric_chunks] or chunk_words
-        best_chunk, best_overlap = None, 0.0
-        for chunk, words in candidates:
-            overlap = sum(1 for t in unique if t in words) / len(unique)
-            if overlap > best_overlap:
-                best_chunk, best_overlap = chunk, overlap
+        sem_scores = _semantic_scores(sentence, [u["text"] for u in candidates])
+        best_unit: Optional[dict[str, Any]] = None
+        best_score = -1.0
+        best_sem: Optional[float] = None
+        for idx, unit in enumerate(candidates):
+            lexical = (
+                len(content & unit["stems"]) / len(content) if content else 0.0
+            )
+            sem = (
+                sem_scores[idx]
+                if sem_scores is not None and idx < len(sem_scores)
+                else None
+            )
+            score = (0.55 * lexical + 0.45 * sem) if sem is not None else lexical
+            if score > best_score:
+                best_unit, best_score, best_sem = unit, score, sem
 
-        supported = best_chunk is not None and union_overlap >= 0.40 and numeric_ok
+        threshold = 0.45 if best_sem is not None else 0.55
+        supported = best_unit is not None and best_score >= threshold
         reason = ""
         if not supported:
-            if not numeric_ok:
-                reason = "Numeric value in claim is not present in the retrieved passages."
-            else:
-                reason = "Insufficient lexical overlap with retrieved passages."
+            reason = "Insufficient lexical or semantic similarity with retrieved passages."
+        elif _has_negation(sentence) != best_unit["neg"]:
+            supported = False
+            reason = "Claim polarity/negation differs from the supporting passage."
+
         claims.append(ClaimResult(
             claim=sentence,
             supported=supported,
-            evidence_doc=best_chunk.doc_name if supported and best_chunk else None,
-            evidence_page=best_chunk.page if supported and best_chunk else None,
-            evidence_quote=(best_chunk.text[:160] if supported and best_chunk else None),
+            evidence_doc=best_unit["chunk"].doc_name if supported and best_unit else None,
+            evidence_page=best_unit["chunk"].page if supported and best_unit else None,
+            evidence_quote=(best_unit["text"][:200] if supported and best_unit else None),
             reason=reason,
         ))
     return claims
+
+
+def _best_chunk_for_claim(
+    claim: str,
+    candidates: list[DocumentChunk],
+    use_semantic: bool = False,
+) -> tuple[Optional[DocumentChunk], float, Optional[float]]:
+    """Pick the candidate passage that best supports a claim."""
+    if not candidates:
+        return None, 0.0, None
+    content = set(_stemmed_tokens(claim))
+    numbers = set(_numbers_in(claim))
+    sem_scores = (
+        _semantic_scores(claim, [c.text or "" for c in candidates])
+        if use_semantic else None
+    )
+    best: Optional[DocumentChunk] = None
+    best_score = -1.0
+    best_sem: Optional[float] = None
+    for i, chunk in enumerate(candidates):
+        text = _normalize_text(chunk.text or "")
+        lexical = (
+            len(content & set(_stemmed_tokens(text))) / len(content)
+            if content else 0.0
+        )
+        sem = (
+            sem_scores[i]
+            if sem_scores is not None and i < len(sem_scores)
+            else None
+        )
+        score = (0.55 * lexical + 0.45 * sem) if sem is not None else lexical
+        if numbers and not numbers.issubset(_chunk_allowed_numbers(chunk)):
+            score -= 1.0
+        if score > best_score:
+            best, best_score, best_sem = chunk, score, sem
+    return best, best_score, best_sem
 
 
 def _ground_claims(claims: list[ClaimResult], chunks: list[DocumentChunk]) -> list[ClaimResult]:
@@ -303,21 +487,17 @@ def _ground_claims(claims: list[ClaimResult], chunks: list[DocumentChunk]) -> li
                         "Cited page is not present in the retrieved passages."
                     grounded.append(c)
                     continue
-            chunk = candidates[0]
+            # Several chunks may share a page; prefer the one containing the
+            # claimed numbers and wording rather than blindly taking the first.
+            chunk = _best_chunk_for_claim(c.claim, candidates)[0]
 
         if chunk is None:
             # No doc given: locate the best supporting chunk ourselves.
-            content = _content_tokens(c.claim)
-            best, best_score = None, 0.0
-            for x in chunks:
-                words = set(_norm_tokens(x.text or ""))
-                score = (
-                    sum(1 for t in set(content) if t in words) / len(set(content))
-                    if content else 0.0
-                )
-                if score > best_score:
-                    best, best_score = x, score
-            if best is not None and best_score >= 0.55:
+            best, best_score, best_sem = _best_chunk_for_claim(
+                c.claim, chunks, use_semantic=True
+            )
+            threshold = 0.45 if best_sem is not None else 0.55
+            if best is not None and best_score >= threshold:
                 chunk = best
                 c.evidence_doc = best.doc_name
                 c.evidence_page = best.page
@@ -329,7 +509,7 @@ def _ground_claims(claims: list[ClaimResult], chunks: list[DocumentChunk]) -> li
             continue
 
         numbers = _numbers_in(c.claim)
-        if numbers and not _numbers_present(numbers, chunk.text or ""):
+        if numbers and not set(numbers).issubset(_chunk_allowed_numbers(chunk)):
             c.supported = False
             c.reason = (c.reason + " " if c.reason else "") + \
                 "Numeric value in claim is not present in the supporting passage."
@@ -353,15 +533,25 @@ def verify_answer(
     citation_checks = _check_citations(citations or [], chunks)
     fabricated = [c.citation for c in citation_checks if not c.valid]
 
-    # ── Contradictory evidence → escalate ────────────────────────────────
+    # ── Contradictory evidence → escalate unless dates resolve precedence ──
     conflict_descs = list(conflicts or [])
+    resolved_conflicts: list[str] = []
     if chunks:
         raw_chunks = [
-            {"text": c.text, "doc_name": c.doc_name, "pub_date": c.pub_date or ""}
+            {
+                "text": c.text,
+                "doc_name": c.doc_name,
+                "pub_date": c.pub_date or "",
+                "effective_date": c.effective_date or "",
+            }
             for c in chunks
         ]
         for cf in _detect_conflicts(raw_chunks):
-            if cf.description not in conflict_descs:
+            if cf.resolved:
+                label = cf.resolution or cf.description
+                if label not in resolved_conflicts:
+                    resolved_conflicts.append(label)
+            elif cf.description not in conflict_descs:
                 conflict_descs.append(cf.description)
     if conflict_descs:
         return VerificationResult(
@@ -370,6 +560,7 @@ def verify_answer(
             citation_checks=citation_checks,
             fabricated_citations=fabricated,
             conflicts=conflict_descs,
+            resolved_conflicts=resolved_conflicts,
             notes="Retrieved official documents contain unresolved contradictions; escalated for human review.",
             attempts=attempts,
             requires_human_review=True,
@@ -382,6 +573,7 @@ def verify_answer(
             confidence=0.0,
             citation_checks=citation_checks,
             fabricated_citations=fabricated,
+            resolved_conflicts=resolved_conflicts,
             notes="No official document evidence was retrieved.",
             attempts=attempts,
         )
@@ -392,12 +584,16 @@ def verify_answer(
             confidence=0.0,
             citation_checks=citation_checks,
             fabricated_citations=fabricated,
+            resolved_conflicts=resolved_conflicts,
             notes="Answer is empty.",
             attempts=attempts,
         )
 
     # ── Extract + judge claims (LLM with deterministic fallback) ─────────
-    parsed = _llm_verify(llm, answer, chunks) if llm is not None else None
+    parsed = (
+        _llm_verify(llm, answer, chunks, resolved_conflicts=resolved_conflicts)
+        if llm is not None else None
+    )
     if parsed is not None:
         claims, llm_conflicts = parsed
         # Only keep claims that actually occur in the current answer.
@@ -410,6 +606,7 @@ def verify_answer(
                 citation_checks=citation_checks,
                 fabricated_citations=fabricated,
                 conflicts=llm_conflicts,
+                resolved_conflicts=resolved_conflicts,
                 notes="Verification found contradictory passages; escalated for human review.",
                 attempts=attempts,
                 requires_human_review=True,
@@ -427,6 +624,7 @@ def verify_answer(
             confidence=0.0,
             citation_checks=citation_checks,
             fabricated_citations=fabricated,
+            resolved_conflicts=resolved_conflicts,
             notes="No verifiable factual claims could be extracted from the answer.",
             attempts=attempts,
         )
@@ -458,6 +656,7 @@ def verify_answer(
         unsupported_claims=unsupported,
         citation_checks=citation_checks,
         fabricated_citations=fabricated,
+        resolved_conflicts=resolved_conflicts,
         notes=notes.strip(),
         attempts=attempts,
     )
@@ -534,27 +733,49 @@ def verification_agent_node(state: dict) -> dict:
             notes="No sufficient evidence to support a policy answer.",
         )
 
-    # Contradictory evidence → escalate for human review.
-    conflict_descs = [c.description for c in draft.conflicts]
+    # Contradictory evidence → escalate unless dates establish precedence.
+    conflict_descs: list[str] = []
+    resolved_conflicts: list[str] = []
+    for cf in draft.conflicts:
+        if cf.resolved:
+            label = cf.resolution or cf.description
+            if label not in resolved_conflicts:
+                resolved_conflicts.append(label)
+        elif cf.description not in conflict_descs:
+            conflict_descs.append(cf.description)
     raw_chunks = [
-        {"text": c.text, "doc_name": c.doc_name, "pub_date": c.pub_date or ""}
+        {
+            "text": c.text,
+            "doc_name": c.doc_name,
+            "pub_date": c.pub_date or "",
+            "effective_date": c.effective_date or "",
+        }
         for c in draft.retrieved_chunks
     ]
     if raw_chunks:
         for cf in _detect_conflicts(raw_chunks):
-            if cf.description not in conflict_descs:
+            if cf.resolved:
+                label = cf.resolution or cf.description
+                if label not in resolved_conflicts:
+                    resolved_conflicts.append(label)
+            elif cf.description not in conflict_descs:
                 conflict_descs.append(cf.description)
     if response.status == "conflict" and not conflict_descs:
-        conflict_descs = ["Reviewer flagged conflicting evidence in the retrieved documents."]
+        if resolved_conflicts:
+            # Only dated supersession was detected; it is resolved by precedence.
+            response.status = "answered"
+        else:
+            conflict_descs = ["Reviewer flagged conflicting evidence in the retrieved documents."]
 
-    if conflict_descs or response.status == "conflict":
+    if conflict_descs:
         checks = _check_citations(response.citations, draft.retrieved_chunks)
         res = VerificationResult(
             status=VerificationStatus.CONFLICTING,
             confidence=0.0,
             citation_checks=checks,
             fabricated_citations=[c.citation for c in checks if not c.valid],
-            conflicts=conflict_descs or ["Unresolved conflict between retrieved documents."],
+            conflicts=conflict_descs,
+            resolved_conflicts=resolved_conflicts,
             notes="Conflicting official provisions detected — escalated for human review.",
             attempts=attempts,
             requires_human_review=True,
@@ -579,6 +800,11 @@ def verification_agent_node(state: dict) -> dict:
         attempts=attempts,
     )
 
+    if resolved_conflicts:
+        for label in resolved_conflicts:
+            if label not in res.resolved_conflicts:
+                res.resolved_conflicts.append(label)
+
     if res.status == VerificationStatus.CONFLICTING:
         response.verification = res
         response.human_review_required = True
@@ -587,6 +813,20 @@ def verification_agent_node(state: dict) -> dict:
         return {"response": response, "verification": res, "verification_attempts": attempts}
 
     if res.status == VerificationStatus.UNVERIFIED:
+        retrieval_attempts = int(state.get("retrieval_attempts", 0) or 0)
+        if retrieval_attempts < MAX_RETRIEVAL_RETRIES:
+            # The evidence gap may be a retrieval miss, not a hallucination:
+            # keep the answer intact until expanded retrieval is re-verified.
+            response.verification = res
+            logger.info(
+                "[VerificationAgent] → UNVERIFIED; expanding retrieval (retry %d)",
+                retrieval_attempts + 1,
+            )
+            return {
+                "response": response,
+                "verification": res,
+                "verification_attempts": attempts,
+            }
         return _apply_unverified(
             response, analysis, attempts,
             notes=res.notes or "Claims could not be verified against the retrieved documents.",
@@ -608,6 +848,66 @@ def verification_agent_node(state: dict) -> dict:
     response.verification = res
     logger.info("[VerificationAgent] → %s (attempt %d)", res.status.value, attempts)
     return {"response": response, "verification": res, "verification_attempts": attempts}
+
+
+def evidence_retrieval_node(state: dict) -> dict:
+    """Expand retrieval using unsupported claim text, then re-verify.
+
+    Triggered when verification fails with UNVERIFIED (a possible retrieval
+    gap). Bounded by MAX_RETRIEVAL_RETRIES via route_after_verification.
+    """
+    draft: Optional[PolicyDraft] = state.get("policy_draft")
+    if draft is None:
+        return {}
+    attempts = int(state.get("retrieval_attempts", 0) or 0) + 1
+    res: Optional[VerificationResult] = state.get("verification")
+
+    queries: list[str] = []
+    if res is not None:
+        for claim in res.unsupported_claims[:3]:
+            queries.append(claim)
+    analysis = draft.query_analysis
+    if analysis is not None:
+        queries.append(analysis.original_query)
+        if analysis.normalized_query:
+            queries.append(analysis.normalized_query)
+
+    retrieved_raw = retrieve_queries(queries, k=RETRIEVAL_K)
+    merged = list(draft.retrieved_chunks)
+    existing_keys = {
+        (c.doc_id, str(c.page or ""), (c.text or "")[:100]) for c in merged
+    }
+    for raw in retrieved_raw:
+        key = (
+            str(raw.get("doc_id", "")),
+            str(raw.get("page", "") or ""),
+            str(raw.get("text", ""))[:100],
+        )
+        if key in existing_keys:
+            continue
+        existing_keys.add(key)
+        merged.append(_to_document_chunk(raw))
+
+    merged.sort(key=lambda c: c.relevance_score, reverse=True)
+    draft.retrieved_chunks = merged[:RETRIEVAL_TOP_K]
+
+    raw_for_conflicts = [
+        {
+            "text": c.text,
+            "doc_name": c.doc_name,
+            "pub_date": c.pub_date or "",
+            "effective_date": c.effective_date or "",
+        }
+        for c in draft.retrieved_chunks
+    ]
+    draft.conflicts = _detect_conflicts(raw_for_conflicts)
+    draft.has_conflict = any(not cf.resolved for cf in draft.conflicts)
+
+    logger.info(
+        "[VerificationAgent] expanded retrieval with %d queries → %d chunks",
+        len(queries), len(draft.retrieved_chunks),
+    )
+    return {"policy_draft": draft, "retrieval_attempts": attempts}
 
 
 def correct_answer_node(state: dict) -> dict:
@@ -640,11 +940,17 @@ def correct_answer_node(state: dict) -> dict:
 
 
 def route_after_verification(state: dict) -> str:
-    """Conditional edge: 'correction' or 'end' (bounded by retry limit)."""
+    """Conditional edge: 'retrieve', 'correction' or 'end' (bounded retries)."""
     res: Optional[VerificationResult] = state.get("verification")
     if res is None:
         return "end"
     attempts = int(state.get("verification_attempts", 0) or 0)
+    retrieval_attempts = int(state.get("retrieval_attempts", 0) or 0)
+    if (
+        res.status == VerificationStatus.UNVERIFIED
+        and retrieval_attempts < MAX_RETRIEVAL_RETRIES
+    ):
+        return "retrieve"
     if (
         res.status == VerificationStatus.PARTIALLY_VERIFIED
         and attempts < MAX_VERIFICATION_ATTEMPTS

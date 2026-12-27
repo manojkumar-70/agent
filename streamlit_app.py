@@ -384,6 +384,8 @@ with tab_ask:
         with a2:
             chunks_list = getattr(pd, "retrieved_chunks", []) or []
             conflicts   = getattr(pd, "conflicts", []) or []
+            unresolved_conflicts = [c for c in conflicts if not getattr(c, "resolved", False)]
+            resolved_conflicts = [c for c in conflicts if getattr(c, "resolved", False)]
             answerable  = getattr(pd, "is_answerable", True)
             st.markdown(f"""
             <div class="agent-card">
@@ -395,9 +397,14 @@ with tab_ask:
                 {'Answerable ✅' if answerable else 'Not answerable 🔴'}
               </div>
             """, unsafe_allow_html=True)
-            if conflicts:
+            if unresolved_conflicts:
                 st.markdown(f'<div class="agent-step"><div class="step-dot dot-orange"></div>'
-                            f'⚠️ <b>{len(conflicts)} conflict(s)</b></div>', unsafe_allow_html=True)
+                            f'⚠️ <b>{len(unresolved_conflicts)} unresolved conflict(s)</b></div>',
+                            unsafe_allow_html=True)
+            elif resolved_conflicts:
+                st.markdown(f'<div class="agent-step"><div class="step-dot dot-green"></div>'
+                            f'🔁 <b>{len(resolved_conflicts)} superseded rule(s) resolved by date</b></div>',
+                            unsafe_allow_html=True)
             for c in chunks_list[:3]:
                 page = f" p.{c.page}" if c.page else ""
                 st.markdown(
@@ -532,6 +539,11 @@ with tab_ask:
                 with st.expander(f"⚠️ Conflicting information ({len(ver.conflicts)})"):
                     for cf in ver.conflicts:
                         st.markdown(f"- {cf}")
+            resolved_ver = getattr(ver, "resolved_conflicts", []) or []
+            if resolved_ver:
+                with st.expander(f"🔁 Superseded rule resolved by date ({len(resolved_ver)})"):
+                    for rc in resolved_ver:
+                        st.markdown(f"- {rc}")
 
         # ── Citations & conflicts expandable ──────────────────────────
         col_cit, col_con = st.columns(2)
@@ -554,7 +566,7 @@ with tab_ask:
                             st.markdown(f"- {row}")
         with col_con:
             if resp.conflict_resolution:
-                with st.expander("⚠️ Conflict Resolution"):
+                with st.expander("🧭 Conflict Resolution"):
                     st.markdown(resp.conflict_resolution)
 
         # ── Feedback buttons ──────────────────────────────────────────
@@ -652,10 +664,10 @@ Each question passes through four independent agents in sequence.
     with col2:
         st.markdown("""
 **📚 Agent 2 — Policy Agent**
-- Searches the vector database (ChromaDB)
+- Searches the vector database (ChromaDB) with several query variants
 - Retrieves the most relevant handbook chunks
 - Drafts an answer with citations
-- Flags when two documents disagree
+- Resolves dated supersessions; flags unresolved disagreements
 """)
     with col3:
         st.markdown("""
@@ -670,8 +682,9 @@ Each question passes through four independent agents in sequence.
 **🛡️ Agent 4 — Verification Agent**
 - Independently verifies every claim
 - Checks citations (document + page)
+- Retries retrieval on evidence gaps
 - Removes unsupported claims or blocks the answer
-- Escalates conflicting policies for human review
+- Escalates unresolved conflicts for human review
 """)
 
     st.markdown("---")

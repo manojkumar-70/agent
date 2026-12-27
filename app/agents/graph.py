@@ -3,9 +3,11 @@ LangGraph workflow connecting the four agents.
 
 Flow:
   query_agent → policy_agent → review_agent → verification_agent
-                                              ├─ VERIFIED/CONFLICTING/UNVERIFIED → END
+                                              ├─ VERIFIED/CONFLICTING → END
+                                              ├─ UNVERIFIED → evidence_retrieval → verification_agent
+                                              │    (bounded by MAX_RETRIEVAL_RETRIES, then safe fallback)
                                               └─ PARTIALLY_VERIFIED → correction → verification_agent
-                                                 (bounded by MAX_VERIFICATION_ATTEMPTS)
+                                                   (bounded by MAX_VERIFICATION_ATTEMPTS)
 """
 from __future__ import annotations
 import logging
@@ -18,6 +20,7 @@ from app.agents.policy_agent import policy_agent_node
 from app.agents.review_agent import review_agent_node
 from app.agents.verification_agent import (
     verification_agent_node,
+    evidence_retrieval_node,
     correct_answer_node,
     route_after_verification,
 )
@@ -35,6 +38,7 @@ def build_graph() -> StateGraph:
     graph.add_node("policy_agent", policy_agent_node)
     graph.add_node("review_agent", review_agent_node)
     graph.add_node("verification_agent", verification_agent_node)
+    graph.add_node("evidence_retrieval", evidence_retrieval_node)
     graph.add_node("correction", correct_answer_node)
 
     # Linear pipeline up to independent verification
@@ -43,12 +47,17 @@ def build_graph() -> StateGraph:
     graph.add_edge("policy_agent", "review_agent")
     graph.add_edge("review_agent", "verification_agent")
 
-    # Conditional routing after verification with a bounded correction loop
+    # Conditional routing after verification with bounded retry loops
     graph.add_conditional_edges(
         "verification_agent",
         route_after_verification,
-        {"correction": "correction", "end": END},
+        {
+            "retrieve": "evidence_retrieval",
+            "correction": "correction",
+            "end": END,
+        },
     )
+    graph.add_edge("evidence_retrieval", "verification_agent")
     graph.add_edge("correction", "verification_agent")
 
     return graph.compile()
@@ -66,7 +75,7 @@ def run_helpdesk(question: str) -> dict:
     """
     Run the full four-agent pipeline and return the final state dict.
     Returns keys: question, query_analysis, policy_draft, response,
-    verification, verification_attempts
+    verification, verification_attempts, retrieval_attempts
     """
     graph = get_graph()
     initial_state = {"question": question}

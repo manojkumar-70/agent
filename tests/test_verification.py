@@ -230,6 +230,175 @@ def test_heuristic_rejects_hallucinated_number():
     assert res.status == VerificationStatus.UNVERIFIED
 
 
+def test_heuristic_handles_morphological_variants_without_semantics(monkeypatch):
+    monkeypatch.setattr(va, "_semantic_scores", lambda claim, passages: None)
+    chunks = [_chunk("Borrowing privileges are suspended when fines remain unpaid.")]
+    draft = _draft(chunks, "Students lose borrowing privilege if unpaid fine exists.",
+                   ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    res = va.verify_answer(resp.final_answer, resp.citations, chunks, llm=FakeLLM(text="garbage"))
+    assert res.status == VerificationStatus.VERIFIED
+
+
+def test_heuristic_semantic_paraphrase_is_supported(monkeypatch):
+    chunks = [_chunk("Library books must be returned within 14 days of borrowing.")]
+    draft = _draft(chunks, "Borrowers should return borrowed materials within a fortnight.",
+                   ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    monkeypatch.setattr(va, "_semantic_scores", lambda claim, passages: [0.9 for _ in passages])
+    res = va.verify_answer(resp.final_answer, resp.citations, chunks, llm=FakeLLM(text="garbage"))
+    assert res.status == VerificationStatus.VERIFIED
+
+
+@pytest.mark.parametrize("passage,claim", [
+    ("Students with 75% attendance are eligible for semester examinations.",
+     "Students with 75% attendance are not eligible for semester examinations."),
+    ("Students with 75% attendance are not eligible for semester examinations.",
+     "Students with 75% attendance are eligible for semester examinations."),
+])
+def test_heuristic_rejects_negation_polarity_mismatch(monkeypatch, passage, claim):
+    chunks = [_chunk(passage)]
+    draft = _draft(chunks, claim, ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    monkeypatch.setattr(va, "_semantic_scores", lambda c, p: [0.95 for _ in p])
+    res = va.verify_answer(resp.final_answer, resp.citations, chunks, llm=FakeLLM(text="garbage"))
+    assert res.status == VerificationStatus.UNVERIFIED
+    assert any(
+        "polarity" in c.reason.lower() or "negation" in c.reason.lower()
+        for c in res.claims if not c.supported
+    )
+
+
+def test_heuristic_rejects_numeric_substring_match(monkeypatch):
+    chunks = [_chunk("A minimum of 75% attendance is mandatory.")]
+    draft = _draft(chunks, "A minimum of 5% attendance is mandatory.",
+                   ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    monkeypatch.setattr(va, "_semantic_scores", lambda c, p: [0.95 for _ in p])
+    res = va.verify_answer(resp.final_answer, resp.citations, chunks, llm=FakeLLM(text="garbage"))
+    assert res.status == VerificationStatus.UNVERIFIED
+
+
+def test_heuristic_ignores_negation_in_unrelated_sentence(monkeypatch):
+    chunks = [_chunk("Late fee is not refundable. A minimum of 75% attendance is mandatory.")]
+    draft = _draft(chunks, "A minimum of 75% attendance is mandatory.",
+                   ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    monkeypatch.setattr(va, "_semantic_scores", lambda c, p: [0.0 for _ in p])
+    res = va.verify_answer(resp.final_answer, resp.citations, chunks, llm=FakeLLM(text="garbage"))
+    assert res.status == VerificationStatus.VERIFIED
+
+
+class SequenceLLM:
+    """Returns a different JSON verification payload on each invocation."""
+
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.calls = 0
+
+    def invoke(self, messages):
+        payload = self.payloads[min(self.calls, len(self.payloads) - 1)]
+        self.calls += 1
+
+        class R:
+            content = json.dumps(payload)
+
+        return R()
+
+
+def test_unverified_answer_triggers_expanded_retrieval_and_reverification(monkeypatch):
+    chunk = _chunk("Students must be regular in attending classes.")
+    answer = "A minimum of 75% attendance is mandatory."
+    draft = _draft([chunk], answer, ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    unsupported = {
+        "claim": answer, "supported": False,
+        "evidence_doc": None, "evidence_page": None, "evidence_quote": None,
+        "reason": "not in passages",
+    }
+    supported = {
+        "claim": answer, "supported": True,
+        "evidence_doc": "CMRIT_Handbook_2024_25.pdf", "evidence_page": 48,
+        "evidence_quote": "A minimum of 75% attendance is mandatory.", "reason": "",
+    }
+    llm = SequenceLLM([
+        {"claims": [unsupported], "conflicts": []},
+        {"claims": [supported], "conflicts": []},
+    ])
+    monkeypatch.setattr(va, "get_llm", lambda *a, **k: llm)
+
+    captured_queries = []
+
+    def fake_retrieve_queries(queries, k=6):
+        captured_queries.extend(queries)
+        return [{
+            "text": "A minimum of 75% attendance is mandatory for semester examinations.",
+            "doc_id": "d1", "doc_name": "CMRIT_Handbook_2024_25.pdf", "page": "48",
+            "pub_date": "2024-01-01", "effective_date": "", "relevance_score": 0.9,
+        }]
+
+    monkeypatch.setattr(va, "retrieve_queries", fake_retrieve_queries)
+    state = {**_state(draft, resp), "retrieval_attempts": 0}
+
+    out1 = va.verification_agent_node(state)
+    assert out1["verification"].status == VerificationStatus.UNVERIFIED
+    # Answer must not be replaced before the retrieval retry is attempted.
+    assert out1["response"].final_answer == answer
+    assert va.route_after_verification({**state, **out1}) == "retrieve"
+
+    out_retr = va.evidence_retrieval_node({**state, **out1})
+    assert out_retr["retrieval_attempts"] == 1
+    assert len(out_retr["policy_draft"].retrieved_chunks) == 2
+    assert any("attendance" in q.lower() for q in captured_queries)
+
+    state2 = {**state, **out1, **out_retr}
+    out2 = va.verification_agent_node(state2)
+    assert out2["verification"].status == VerificationStatus.VERIFIED
+    assert out2["response"].final_answer == answer
+    assert out2["response"].status == "answered"
+    assert va.route_after_verification({**state2, **out2}) == "end"
+
+
+def test_expanded_retrieval_still_falls_back_when_evidence_never_supports_claim(monkeypatch):
+    chunk = _chunk("Students must be regular in attending classes.")
+    answer = "Hostel fees are Rs 5000 per semester."
+    draft = _draft([chunk], answer, ["CMRIT_Handbook_2024_25.pdf"])
+    resp = _response(draft)
+    unsupported = {
+        "claim": answer, "supported": False,
+        "evidence_doc": None, "evidence_page": None, "evidence_quote": None,
+        "reason": "not in passages",
+    }
+    llm = SequenceLLM([{"claims": [unsupported], "conflicts": []}])
+    monkeypatch.setattr(va, "get_llm", lambda *a, **k: llm)
+
+    retrieve_calls = []
+
+    def fake_retrieve_queries(queries, k=6):
+        retrieve_calls.append(queries)
+        return [{
+            "text": "The hostel has a warden and visiting hours.",
+            "doc_id": "d2", "doc_name": "Hostel_Rules.pdf", "page": "1",
+            "pub_date": "", "effective_date": "", "relevance_score": 0.5,
+        }]
+
+    monkeypatch.setattr(va, "retrieve_queries", fake_retrieve_queries)
+    state = {**_state(draft, resp), "retrieval_attempts": 0}
+
+    out1 = va.verification_agent_node(state)
+    assert va.route_after_verification({**state, **out1}) == "retrieve"
+
+    out_retr = va.evidence_retrieval_node({**state, **out1})
+    state2 = {**state, **out1, **out_retr}
+    out2 = va.verification_agent_node(state2)
+    assert out2["response"].final_answer == va.SAFE_FALLBACK
+    assert out2["response"].status == "escalated"
+    assert out2["verification"].status == VerificationStatus.UNVERIFIED
+    assert out2["verification"].fallback_used is True
+    assert va.route_after_verification({**state2, **out2}) == "end"
+    assert len(retrieve_calls) == 1
+
+
 # ─── Graph integration / routing ──────────────────────────────────────────────
 
 def test_verification_node_applies_safe_fallback_when_unverified(monkeypatch):
@@ -241,7 +410,9 @@ def test_verification_node_applies_safe_fallback_when_unverified(monkeypatch):
         "conflicts": [],
     })
     monkeypatch.setattr(va, "get_llm", lambda *a, **k: fake_llm)
-    out = va.verification_agent_node(_state(draft, resp))
+    state = _state(draft, resp)
+    state["retrieval_attempts"] = va.MAX_RETRIEVAL_RETRIES  # retries exhausted
+    out = va.verification_agent_node(state)
     r = out["response"]
     assert r.final_answer == va.SAFE_FALLBACK
     assert r.status == "escalated"
@@ -302,14 +473,18 @@ def test_verification_retry_limit_forces_fallback(monkeypatch):
         "conflicts": [],
     })
     monkeypatch.setattr(va, "get_llm", lambda *a, **k: fake_llm)
+    # Expanded retrieval finds nothing new; it must still terminate in fallback.
+    monkeypatch.setattr(va, "retrieve_queries", lambda queries, k=6: [])
 
     state = _state(draft, resp)
-    for attempt in range(1, va.MAX_VERIFICATION_ATTEMPTS + 1):
+    for _ in range(va.MAX_VERIFICATION_ATTEMPTS + va.MAX_RETRIEVAL_RETRIES):
         out = va.verification_agent_node(state)
         state = {**state, **out}
         route = va.route_after_verification(state)
         if route == "correction":
             state["response"] = va.correct_answer_node(state)["response"]
+        elif route == "retrieve":
+            state.update(va.evidence_retrieval_node(state))
         else:
             break
 

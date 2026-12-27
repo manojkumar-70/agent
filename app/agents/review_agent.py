@@ -21,8 +21,9 @@ Your job is to:
 
 1. Verify every factual claim in the draft is supported by the passages.
 2. Flag any claim that is NOT supported (mark it [UNSUPPORTED]).
-3. If two documents conflict, state clearly which one governs (the more
-   recently issued circular supersedes an older handbook provision).
+3. If two documents conflict, the one with the later effective/publication
+   date governs (a newer circular supersedes an older handbook provision).
+   A dated supersession is RESOLVED, not an unresolved conflict.
 4. Rewrite or trim the answer so it contains only supported, accurate information.
 5. Assign a confidence score from 0.0 to 1.0.
 
@@ -104,14 +105,22 @@ def review_agent_node(state: dict) -> dict:
 
     # ── Build context for review ──────────────────────────────────────────
     evidence = "\n\n".join(
-        f"[{c.doc_name}, page {c.page or 'N/A'}]: {c.text}"
+        f"[{c.doc_name}, page {c.page or 'N/A'}"
+        f"{', effective ' + c.effective_date if c.effective_date else ''}"
+        f"{', published ' + c.pub_date if c.pub_date and not c.effective_date else ''}]: {c.text}"
         for c in draft.retrieved_chunks[:5]
     )
 
+    unresolved_conflicts = [cf for cf in draft.conflicts if not cf.resolved]
+    resolved_conflicts = [cf for cf in draft.conflicts if cf.resolved]
     conflict_note = ""
-    if draft.has_conflict:
-        conflict_note = "\n\nCONFLICT DETECTED:\n" + "\n".join(
-            f"• {cf.description}" for cf in draft.conflicts
+    if unresolved_conflicts:
+        conflict_note += "\n\nUNRESOLVED CONFLICT DETECTED:\n" + "\n".join(
+            f"• {cf.description}" for cf in unresolved_conflicts
+        )
+    if resolved_conflicts:
+        conflict_note += "\n\nRESOLVED BY DATE (newer document governs; do NOT escalate as a conflict):\n" + "\n".join(
+            f"• {cf.resolution or cf.description}" for cf in resolved_conflicts
         )
 
     llm = get_llm(temperature=0)
@@ -150,20 +159,16 @@ def review_agent_node(state: dict) -> dict:
 
     # ── Conflict resolution note ──────────────────────────────────────────
     conflict_resolution = None
-    if draft.has_conflict:
-        # Pick the most recently dated document
-        dated = sorted(
-            draft.retrieved_chunks,
-            key=lambda c: c.pub_date or "0000-00-00",
-            reverse=True,
-        )
-        governing = dated[0].doc_name if dated else "most recent document"
+    if unresolved_conflicts:
         conflict_resolution = (
-            f"**Conflict Resolution:** Multiple documents contain different values "
-            f"for this policy. The most recently issued document "
-            f"(**{governing}**) takes precedence on conflicting clauses. "
-            f"Please verify with the Academic Office for the officially effective rule."
+            "**Conflict Resolution:** Multiple documents contain unresolved "
+            "conflicting values for this policy (no newer document establishes "
+            "precedence). Please verify with the Academic Office for the "
+            "officially effective rule."
         )
+    elif resolved_conflicts:
+        lines = [cf.resolution or cf.description for cf in resolved_conflicts]
+        conflict_resolution = "**Supersession Note:** " + " ".join(dict.fromkeys(lines))
 
     # ── Build final answer ────────────────────────────────────────────────
     final_answer = review["final_answer"]
@@ -171,7 +176,7 @@ def review_agent_node(state: dict) -> dict:
     if not final_answer or final_answer.startswith("The answer is confirmed"):
         final_answer = draft.draft_answer
 
-    if conflict_resolution:
+    if conflict_resolution and unresolved_conflicts:
         final_answer = final_answer.rstrip() + "\n\n" + conflict_resolution
 
     # Append clarification prompt if needed

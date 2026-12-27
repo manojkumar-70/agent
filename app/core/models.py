@@ -45,6 +45,14 @@ class Conflict(BaseModel):
     doc_a: str
     doc_b: str
     description: str
+    metric: Optional[str] = None
+    value_a: Optional[str] = None
+    value_b: Optional[str] = None
+    date_a: Optional[str] = None
+    date_b: Optional[str] = None
+    resolved: bool = False
+    governing_doc: Optional[str] = None
+    resolution: Optional[str] = None
 
 
 class PolicyDraft(BaseModel):
@@ -92,6 +100,7 @@ class VerificationResult(BaseModel):
     citation_checks: list[CitationCheck] = Field(default_factory=list)
     fabricated_citations: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
+    resolved_conflicts: list[str] = Field(default_factory=list)
     notes: str = ""
     attempts: int = 1
     requires_human_review: bool = False
@@ -131,3 +140,4 @@ class HelpdeskGraphState(TypedDict, total=False):
     response: ReviewedResponse
     verification: VerificationResult
     verification_attempts: int
+    retrieval_attempts: int
