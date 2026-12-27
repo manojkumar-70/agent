@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from app.core.models import (
     QueryAnalysis, PolicyDraft, DocumentChunk, Conflict,
 )
+from app.core.config import RELEVANCE_THRESHOLD
 from app.core.document_processor import retrieve
 from app.core.llm_provider import get_llm
 
@@ -124,7 +125,7 @@ def policy_agent_node(state: dict) -> dict:
     ]
 
     # ── Check answerability ───────────────────────────────────────────────
-    if not doc_chunks or max(c.relevance_score for c in doc_chunks) < 0.15:
+    if not doc_chunks or max(c.relevance_score for c in doc_chunks) < RELEVANCE_THRESHOLD:
         draft = PolicyDraft(
             query_analysis=analysis,
             retrieved_chunks=doc_chunks,

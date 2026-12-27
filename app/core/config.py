@@ -25,6 +25,10 @@ VECTORSTORE_DIR     = Path(os.getenv("VECTORSTORE_DIR", "data/vectorstore"))
 DB_PATH             = Path(os.getenv("DB_PATH", "data/helpdesk.db"))
 
 RETRIEVAL_K         = int(os.getenv("RETRIEVAL_K", "6"))
+# Minimum top-chunk cosine similarity (1 - distance) for a query to be answerable.
+# Off-topic/gibberish queries score ~0.12-0.29 on all-MiniLM-L6-v2; genuine policy
+# questions score >=0.33 in calibration runs.
+RELEVANCE_THRESHOLD = float(os.getenv("RELEVANCE_THRESHOLD", "0.30"))
 CHUNK_SIZE          = int(os.getenv("CHUNK_SIZE", "600"))
 CHUNK_OVERLAP       = int(os.getenv("CHUNK_OVERLAP", "100"))
 

@@ -170,9 +170,6 @@ def review_agent_node(state: dict) -> dict:
     # If review returned generic/empty text, use the policy draft
     if not final_answer or final_answer.startswith("The answer is confirmed"):
         final_answer = draft.draft_answer
-    # Escalated with real answer content → downgrade to answered
-    if status == "escalated" and "[UNSUPPORTED]" not in final_answer and len(final_answer) > 50:
-        status = "answered"
 
     if conflict_resolution:
         final_answer = final_answer.rstrip() + "\n\n" + conflict_resolution
