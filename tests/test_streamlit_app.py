@@ -55,3 +55,79 @@ def test_config_toml_is_valid_without_bom():
     assert not raw.startswith(b"\xef\xbb\xbf"), "config.toml starts with a UTF-8 BOM"
     cfg = tomllib.loads(raw.decode("utf-8"))
     assert cfg["theme"]["primaryColor"] == "#4353d8"
+
+
+def test_verification_result_is_rendered(monkeypatch, tmp_path):
+    import app.agents.graph as graph
+    from app.core.models import (
+        CitationCheck,
+        ClaimResult,
+        DocumentChunk,
+        PolicyDraft,
+        QueryAnalysis,
+        QueryEntities,
+        ReviewedResponse,
+        VerificationResult,
+        VerificationStatus,
+    )
+
+    calls = []
+    _patch_side_effects(monkeypatch, tmp_path, calls)
+
+    qa = QueryAnalysis(
+        original_query="What is the minimum attendance?",
+        category="Attendance", intent="Check eligibility",
+        entities=QueryEntities(), normalized_query="minimum attendance",
+    )
+    chunk = DocumentChunk(
+        doc_id="d1", doc_name="CMRIT_Handbook_2024_25.pdf", page=48,
+        text="A minimum of 75% attendance is mandatory.", relevance_score=0.8,
+    )
+    draft = PolicyDraft(
+        query_analysis=qa, retrieved_chunks=[chunk],
+        draft_answer="Good claim.", citations=["CMRIT_Handbook_2024_25.pdf"],
+        is_answerable=True,
+    )
+    verification = VerificationResult(
+        status=VerificationStatus.PARTIALLY_VERIFIED,
+        confidence=0.5,
+        claims=[
+            ClaimResult(claim="Good claim.", supported=True,
+                        evidence_doc="CMRIT_Handbook_2024_25.pdf", evidence_page=48),
+            ClaimResult(claim="Bad claim.", supported=False),
+        ],
+        unsupported_claims=["Bad claim."],
+        fabricated_citations=["Ghost_Policy.pdf"],
+        citation_checks=[CitationCheck(citation="Ghost_Policy.pdf", valid=False)],
+        attempts=2,
+    )
+    resp = ReviewedResponse(
+        policy_draft=draft, final_answer="Good claim.", status="answered",
+        confidence=0.5, reviewer_notes="notes",
+        citations=["CMRIT_Handbook_2024_25.pdf"], verification=verification,
+    )
+    monkeypatch.setattr(
+        graph, "run_helpdesk",
+        lambda q: {
+            "response": resp, "query_analysis": qa, "policy_draft": draft,
+            "verification": verification, "verification_attempts": 2,
+        },
+    )
+
+    at = AppTest.from_file(APP, default_timeout=15)
+    at.run()
+    at.text_input[0].set_value("What is the minimum attendance?")
+    ask = next(b for b in at.button if b.label.strip() == "Ask →")
+    ask.click()
+    at.run()
+    assert not at.exception
+
+    md = " ".join(m.value for m in at.markdown)
+    assert "Evidence verification: PARTIALLY VERIFIED" in md
+    assert "Good claim." in md
+    assert "p.48" in md  # verified source page is shown
+    assert "4 · Verification Agent" in md
+
+    labels = [e.label for e in at.expander]
+    assert any("Unsupported claims" in lbl for lbl in labels), labels
+    assert any("Fabricated citations" in lbl for lbl in labels), labels

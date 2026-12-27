@@ -4,9 +4,11 @@
 
 A retrieval-augmented helpdesk that answers questions about college policies
 (attendance, examinations, library, hostel, fees, scholarships) straight from the
-official handbook and circulars. A three-agent pipeline — **query → policy → review** —
-retrieves evidence, drafts an answer, and checks it for conflicts or unsupported
-claims before anything is released.
+official handbook and circulars. A four-agent pipeline — **query → policy → review →
+verification** — retrieves evidence, drafts an answer, and independently verifies every
+claim and citation against the retrieved sources. Unsupported claims are removed or the
+answer is replaced with a safe fallback; conflicting policies are escalated for human
+review.
 
 ## Quick start
 
@@ -36,17 +38,18 @@ secrets are exposed as environment variables, so `app/core/config.py` reads eith
 | `GROQ_API_KEY` / `OPENAI_API_KEY` / `GOOGLE_API_KEY` | provider credentials |
 | `EMBEDDING_PROVIDER` | `sentence-transformers` (default, local) or `openai` |
 | `RETRIEVAL_K`, `CHUNK_SIZE`, `CHUNK_OVERLAP` | retrieval tuning |
+| `MAX_VERIFICATION_ATTEMPTS` | correction rounds before the safe fallback (default `2`) |
 
 ## Layout
 
 ```
-app/agents/    query, policy and review agents + LangGraph orchestration
+app/agents/    query, policy, review and verification agents + LangGraph orchestration
 app/core/      config, LLM providers, document processing, SQLite history
 app/api/       FastAPI routes
 streamlit_app.py   hosted UI (Streamlit Community Cloud)
 ingest_and_demo.py CLI ingestion + demo queries
 data/documents source PDFs (the index itself is gitignored)
-tests/         pipeline tests
+tests/         pipeline, verification, API and UI tests
 ```
 
 ## Deployment

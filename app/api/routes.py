@@ -52,6 +52,7 @@ async def query(req: QueryRequest):
         confidence=resp.confidence,
     )
 
+    verification = getattr(resp, "verification", None)
     return {
         "question": req.question,
         "category": qa.category if qa else "Unknown",
@@ -63,6 +64,8 @@ async def query(req: QueryRequest):
         "conflicts": [c.dict() for c in state["policy_draft"].conflicts] if state.get("policy_draft") else [],
         "reviewer_notes": resp.reviewer_notes,
         "escalation_target": resp.escalation_target,
+        "human_review_required": getattr(resp, "human_review_required", False),
+        "verification": verification.model_dump(mode="json") if verification else None,
     }
 
 

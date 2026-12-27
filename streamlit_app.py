@@ -98,6 +98,12 @@ html, body, [data-testid="stAppViewContainer"] {
 .sb-escalated{background:#fce4ec;color:#b71c1c;}
 .sb-needs_clarification{background:#e3f2fd;color:#0d47a1;}
 
+/* ── verification badges ── */
+.sb-verified{background:#e8f5e9;color:#1b5e20;}
+.sb-partially_verified{background:#fff8e1;color:#f57f17;}
+.sb-unverified{background:#fce4ec;color:#b71c1c;}
+.sb-conflicting{background:#f3e5f5;color:#6a1b9a;}
+
 /* ── confidence ring ── */
 .conf-row{display:flex;align-items:center;gap:.7rem;margin-top:.5rem;}
 .conf-bar-bg{background:#e0e0e0;border-radius:6px;height:8px;flex:1;}
@@ -290,6 +296,8 @@ with tab_ask:
                 '<span class="flow-node">📚 Policy Agent</span>'
                 '<span class="flow-arrow">→</span>'
                 '<span class="flow-node">✅ Review Agent</span>'
+                '<span class="flow-arrow">→</span>'
+                '<span class="flow-node">🛡️ Verification Agent</span>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -300,7 +308,8 @@ with tab_ask:
             time.sleep(0.3)
             bar.progress(33, text="Policy Agent retrieving documents…")
             time.sleep(0.2)
-            bar.progress(66, text="Review Agent verifying answer…")
+            bar.progress(66, text="Review Agent drafting answer…")
+            bar.progress(80, text="Verification Agent checking claims & citations…")
 
             state = run_helpdesk(question.strip())
 
@@ -342,7 +351,7 @@ with tab_ask:
 
         # ── Agent pipeline trace ──────────────────────────────────────
         st.markdown("### 🔁 Agent Pipeline Trace")
-        a1, a2, a3 = st.columns(3)
+        a1, a2, a3, a4 = st.columns(4)
 
         with a1:
             cat = getattr(qa, "category", "General")
@@ -427,6 +436,55 @@ with tab_ask:
                             unsafe_allow_html=True)
             st.markdown('</div>', unsafe_allow_html=True)
 
+        ver = getattr(resp, "verification", None)
+        with a4:
+            if ver is not None:
+                vstatus = ver.status.value if hasattr(ver.status, "value") else str(ver.status)
+                v_icon = {
+                    "VERIFIED": "✅", "PARTIALLY_VERIFIED": "🟡",
+                    "UNVERIFIED": "🔴", "CONFLICTING": "⚠️",
+                }.get(vstatus, "❓")
+                n_claims = len(ver.claims)
+                n_ok = sum(1 for c in ver.claims if c.supported)
+                st.markdown(f"""
+                <div class="agent-card">
+                  <h4>🛡️ Agent 4 · Verification Agent</h4>
+                  <span class="sbadge sb-{vstatus.lower()}">{v_icon} {vstatus.replace('_',' ')}</span>
+                """, unsafe_allow_html=True)
+                if n_claims:
+                    st.markdown(f'<div class="agent-step"><div class="step-dot dot-blue"></div>'
+                                f'<b>{n_ok}/{n_claims}</b>&nbsp;claims supported</div>',
+                                unsafe_allow_html=True)
+                if ver.fabricated_citations:
+                    st.markdown(f'<div class="agent-step"><div class="step-dot dot-red"></div>'
+                                f'🚫 <b>{len(ver.fabricated_citations)}</b> fabricated citation(s)</div>',
+                                unsafe_allow_html=True)
+                if ver.unsupported_claims:
+                    st.markdown(f'<div class="agent-step"><div class="step-dot dot-orange"></div>'
+                                f'⚠️ <b>{len(ver.unsupported_claims)}</b> unsupported claim(s)</div>',
+                                unsafe_allow_html=True)
+                if ver.conflicts:
+                    st.markdown(f'<div class="agent-step"><div class="step-dot dot-orange"></div>'
+                                f'⚠️ <b>{len(ver.conflicts)}</b> conflicting provision(s)</div>',
+                                unsafe_allow_html=True)
+                if ver.requires_human_review:
+                    st.markdown('<div class="agent-step"><div class="step-dot dot-red"></div>'
+                                '👤 Human review required</div>', unsafe_allow_html=True)
+                if getattr(ver, "attempts", 1) > 1:
+                    st.markdown(f'<div class="agent-step"><div class="step-dot dot-blue"></div>'
+                                f'Correction round {ver.attempts - 1}</div>', unsafe_allow_html=True)
+                if getattr(ver, "fallback_used", False):
+                    st.markdown('<div class="agent-step"><div class="step-dot dot-red"></div>'
+                                'Safe fallback shown</div>', unsafe_allow_html=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+            else:
+                st.markdown("""
+                <div class="agent-card">
+                  <h4>🛡️ Agent 4 · Verification Agent</h4>
+                  <span class="sbadge sb-needs_clarification">NOT RUN</span>
+                </div>
+                """, unsafe_allow_html=True)
+
         # ── Final answer ──────────────────────────────────────────────
         st.markdown("---")
         ans_cls = {
@@ -436,15 +494,64 @@ with tab_ask:
         st.markdown(f'<div class="ans-card {ans_cls}">', unsafe_allow_html=True)
         st.markdown(f"**{s_icon} Answer**")
         st.markdown(resp.final_answer)
+        if ver is not None:
+            vstatus = ver.status.value if hasattr(ver.status, "value") else str(ver.status)
+            v_icon = {
+                "VERIFIED": "✅", "PARTIALLY_VERIFIED": "🟡",
+                "UNVERIFIED": "🔴", "CONFLICTING": "⚠️",
+            }.get(vstatus, "❓")
+            st.markdown(
+                f'<span class="sbadge sb-{vstatus.lower()}">'
+                f'{v_icon} Evidence verification: {vstatus.replace("_", " ")}</span>',
+                unsafe_allow_html=True,
+            )
         st.markdown('</div>', unsafe_allow_html=True)
+
+        # ── Verification warnings & human review ──────────────────────
+        if ver is not None:
+            if getattr(ver, "fallback_used", False):
+                st.warning(
+                    "🛡️ The generated answer could not be verified against the "
+                    "official documents, so a safe fallback was returned instead."
+                )
+            if getattr(resp, "human_review_required", False) or getattr(ver, "requires_human_review", False):
+                tgt = getattr(resp, "escalation_target", "") or "the concerned department"
+                st.warning(
+                    f"👤 **Human review required** — this query has been escalated to **{tgt}** "
+                    "because the official documents do not give a single consistent answer."
+                )
+            if ver.unsupported_claims:
+                with st.expander(f"⚠️ Unsupported claims removed ({len(ver.unsupported_claims)})"):
+                    for uc in ver.unsupported_claims:
+                        st.markdown(f"- ~~{uc}~~")
+            if ver.fabricated_citations:
+                with st.expander(f"🚫 Fabricated citations blocked ({len(ver.fabricated_citations)})"):
+                    for fc in ver.fabricated_citations:
+                        st.markdown(f"- {fc} — not present in the retrieved documents")
+            if ver.conflicts:
+                with st.expander(f"⚠️ Conflicting information ({len(ver.conflicts)})"):
+                    for cf in ver.conflicts:
+                        st.markdown(f"- {cf}")
 
         # ── Citations & conflicts expandable ──────────────────────────
         col_cit, col_con = st.columns(2)
         with col_cit:
-            if resp.citations:
+            evidence_rows = []
+            if ver is not None:
+                for c in ver.claims:
+                    if c.supported and c.evidence_doc:
+                        page = f", p.{c.evidence_page}" if c.evidence_page else ""
+                        label = f"{c.evidence_doc}{page}"
+                        if label not in evidence_rows:
+                            evidence_rows.append(label)
+            if resp.citations or evidence_rows:
                 with st.expander(f"📎 Citations ({len(resp.citations)})"):
                     for c in resp.citations:
                         st.markdown(f"- {c}")
+                    if evidence_rows:
+                        st.caption("Verified source passages:")
+                        for row in evidence_rows:
+                            st.markdown(f"- {row}")
         with col_con:
             if resp.conflict_resolution:
                 with st.expander("⚠️ Conflict Resolution"):
@@ -529,11 +636,11 @@ with tab_history:
 with tab_about:
     st.markdown("## How it works")
     st.markdown("""
-The **Campus Policy Helpdesk** uses a three-agent AI pipeline built on **LangGraph**.
-Each question passes through three independent agents in sequence.
+The **Campus Policy Helpdesk** uses a four-agent AI pipeline built on **LangGraph**.
+Each question passes through four independent agents in sequence.
 """)
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3, col4 = st.columns(4)
     with col1:
         st.markdown("""
 **🔍 Agent 1 — Query Agent**
@@ -558,12 +665,20 @@ Each question passes through three independent agents in sequence.
 - Assigns a confidence score
 - Escalates if no policy covers it
 """)
+    with col4:
+        st.markdown("""
+**🛡️ Agent 4 — Verification Agent**
+- Independently verifies every claim
+- Checks citations (document + page)
+- Removes unsupported claims or blocks the answer
+- Escalates conflicting policies for human review
+""")
 
     st.markdown("---")
     st.markdown("### Tech Stack")
     tc = st.columns(4)
     for col, (name, detail) in zip(tc, [
-        ("LangGraph","Multi-agent orchestration"),
+        ("LangGraph","Four-agent orchestration"),
         ("ChromaDB","Vector search & RAG"),
         ("Groq LLM","Fast inference"),
         ("Streamlit","This UI"),

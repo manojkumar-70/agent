@@ -1,6 +1,7 @@
 """Pydantic models shared across all agents."""
 from __future__ import annotations
-from typing import Any, Optional
+from enum import Enum
+from typing import Any, Optional, TypedDict
 from pydantic import BaseModel, Field
 
 
@@ -57,6 +58,46 @@ class PolicyDraft(BaseModel):
     unanswerable_reason: Optional[str] = None
 
 
+# ─── Verification Agent output ────────────────────────────────────────────────
+
+class VerificationStatus(str, Enum):
+    VERIFIED = "VERIFIED"
+    PARTIALLY_VERIFIED = "PARTIALLY_VERIFIED"
+    UNVERIFIED = "UNVERIFIED"
+    CONFLICTING = "CONFLICTING"
+
+
+class ClaimResult(BaseModel):
+    claim: str
+    supported: bool
+    evidence_doc: Optional[str] = None
+    evidence_page: Optional[int] = None
+    evidence_quote: Optional[str] = None
+    reason: str = ""
+
+
+class CitationCheck(BaseModel):
+    citation: str
+    valid: bool
+    doc_name: Optional[str] = None
+    page: Optional[int] = None
+    reason: str = ""
+
+
+class VerificationResult(BaseModel):
+    status: VerificationStatus
+    confidence: float = 0.0
+    claims: list[ClaimResult] = Field(default_factory=list)
+    unsupported_claims: list[str] = Field(default_factory=list)
+    citation_checks: list[CitationCheck] = Field(default_factory=list)
+    fabricated_citations: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+    notes: str = ""
+    attempts: int = 1
+    requires_human_review: bool = False
+    fallback_used: bool = False
+
+
 # ─── Review Agent output ──────────────────────────────────────────────────────
 
 class ReviewedResponse(BaseModel):
@@ -68,6 +109,8 @@ class ReviewedResponse(BaseModel):
     citations: list[str]
     conflict_resolution: Optional[str] = None
     escalation_target: Optional[str] = None
+    verification: Optional[VerificationResult] = None
+    human_review_required: bool = False
 
 
 # ─── LangGraph shared state ───────────────────────────────────────────────────
@@ -78,3 +121,13 @@ class HelpdeskState(BaseModel):
     policy_draft: Optional[PolicyDraft] = None
     response: Optional[ReviewedResponse] = None
     error: Optional[str] = None
+
+
+class HelpdeskGraphState(TypedDict, total=False):
+    """Typed state passed between LangGraph nodes."""
+    question: str
+    query_analysis: QueryAnalysis
+    policy_draft: PolicyDraft
+    response: ReviewedResponse
+    verification: VerificationResult
+    verification_attempts: int
