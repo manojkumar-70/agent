@@ -23,6 +23,7 @@ You must return a JSON object – nothing else – with these exact fields:
 
 {
   "category": "<Attendance|Examinations|Library|Scholarships|General>",
+  "is_policy_related": <true|false>,
   "intent": "<one sentence describing what the student wants to know>",
   "entities": {
     "semester": "<null or value>",
@@ -43,6 +44,11 @@ grace marks, malpractice, or revaluation.
 Classify into Library if about borrowing, fines, renewals, or access.
 Classify into Scholarships if about merit/need-based aid, fee concession, SC/ST/OBC.
 Otherwise classify as General.
+
+Set "is_policy_related" to false when the question is NOT about college or
+campus policies — for example sports results, weather, jokes, general
+trivia, coding help, news, or celebrity gossip. Out-of-scope questions get
+false even though they are still well-formed questions.
 """
 
 
@@ -70,11 +76,22 @@ _INTENT_RE = {
 }
 
 
+_CAMPUS_KW = [
+    "college", "campus", "cmrit", "university", "student", "admission",
+    "department", "principal", "faculty", "course", "semester", "hostel",
+    "policy", "rule", "handbook", "identity", "card", "transport",
+    "holiday", "calendar", "exam", "attendance", "scholarship", "library",
+]
+
+
 def _rule_based_classify(question: str) -> dict[str, Any]:
     q = question.lower()
     scores = {d: sum(q.count(kw) for kw in kws) for d, kws in _DOMAIN_KW.items()}
     best = max(scores, key=scores.get)
     category = best if scores[best] > 0 else "General"
+    is_policy_related = (
+        scores[best] > 0 or any(re.search(r'\b' + kw + r'\b', q) for kw in _CAMPUS_KW)
+    )
 
     intent = "General enquiry"
     for label, pattern in _INTENT_RE.items():
@@ -96,6 +113,7 @@ def _rule_based_classify(question: str) -> dict[str, Any]:
 
     return {
         "category": category,
+        "is_policy_related": is_policy_related,
         "intent": f"{intent} about {category.lower()} policy",
         "entities": {
             "semester": sem.group(0).strip() if sem else None,
@@ -151,6 +169,12 @@ def query_agent_node(state: dict) -> dict:
         subject=data["entities"].get("subject"),
     )
 
+    related = data.get("is_policy_related")
+    if related is None:
+        related = _rule_based_classify(question)["is_policy_related"]
+    elif isinstance(related, str):
+        related = related.strip().lower() in ("true", "yes", "1")
+
     analysis = QueryAnalysis(
         original_query=question,
         category=data.get("category", "General"),
@@ -159,6 +183,7 @@ def query_agent_node(state: dict) -> dict:
         clarification_required=bool(data.get("clarification_required", False)),
         clarification_question=data.get("clarification_question"),
         normalized_query=data.get("normalized_query", question),
+        is_policy_related=bool(related),
     )
 
     logger.info("[QueryAgent] → category=%s, intent=%s", analysis.category, analysis.intent)

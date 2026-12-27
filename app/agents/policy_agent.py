@@ -93,6 +93,22 @@ def policy_agent_node(state: dict) -> dict:
     analysis: QueryAnalysis = state["query_analysis"]
     logger.info("[PolicyAgent] Retrieving for: %s", analysis.normalized_query[:80])
 
+    # ── Off-topic questions never reach retrieval or the LLM ──────────────
+    if not analysis.is_policy_related:
+        draft = PolicyDraft(
+            query_analysis=analysis,
+            retrieved_chunks=[],
+            draft_answer=(
+                "This question is not related to campus policies, so the "
+                "policy documents cannot answer it."
+            ),
+            citations=[],
+            is_answerable=False,
+            unanswerable_reason="Question is outside the scope of the policy documents.",
+        )
+        logger.info("[PolicyAgent] → not answerable (off-topic question)")
+        return {"policy_draft": draft}
+
     # ── Retrieve ──────────────────────────────────────────────────────────
     chunks_raw = retrieve(analysis.normalized_query)
 

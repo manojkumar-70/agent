@@ -24,6 +24,7 @@ class QueryAnalysis(BaseModel):
     clarification_question: Optional[str] = None
     normalized_query: str
     confidence: float = 1.0
+    is_policy_related: bool = True
 
 
 # ─── Policy Agent output ──────────────────────────────────────────────────────

@@ -91,3 +91,56 @@ def test_reviewer_escalate_verdict_is_not_downgraded_to_answered(monkeypatch):
     monkeypatch.setattr(review_agent, "get_llm", lambda *a, **k: FakeLLM())
     state = review_agent.review_agent_node({"policy_draft": draft})
     assert state["response"].status == "escalated"
+
+
+def test_rule_based_classifier_flags_off_topic():
+    from app.agents.query_agent import _rule_based_classify
+
+    assert _rule_based_classify("Who won the 1888 cricket match?")["is_policy_related"] is False
+    assert _rule_based_classify("What is the minimum attendance required?")["is_policy_related"] is True
+
+
+def test_query_agent_propagates_llm_off_topic_flag(monkeypatch):
+    from app.agents import query_agent
+
+    class FakeLLM:
+        def invoke(self, messages):
+            class R:
+                content = (
+                    '{"category":"General","intent":"Answer a sports trivia question",'
+                    '"entities":{},"clarification_required":false,"clarification_question":null,'
+                    '"normalized_query":"won cricket match","is_policy_related":false}'
+                )
+            return R()
+
+    monkeypatch.setattr(query_agent, "get_llm", lambda *a, **k: FakeLLM())
+    state = query_agent.query_agent_node({"question": "Who won the 1888 cricket match?"})
+    assert state["query_analysis"].is_policy_related is False
+
+
+def test_off_topic_query_escalates_without_retrieval_or_llm(monkeypatch):
+    monkeypatch.setattr(
+        policy_agent,
+        "retrieve",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("retrieval must be skipped")),
+    )
+    monkeypatch.setattr(
+        policy_agent,
+        "get_llm",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("LLM must not be called")),
+    )
+    analysis = _analysis("Who won the 1888 cricket match?")
+    analysis.is_policy_related = False
+    state = policy_agent.policy_agent_node({"query_analysis": analysis})
+    draft = state["policy_draft"]
+    assert draft.is_answerable is False
+    assert draft.citations == []
+
+
+def test_end_to_end_off_topic_query_escalates_in_demo_mode(monkeypatch):
+    import app.core.llm_provider as llm_provider
+    from app.agents.graph import run_helpdesk
+
+    monkeypatch.setattr(llm_provider, "LLM_PROVIDER", "demo")
+    resp = run_helpdesk("Who won the 1888 cricket match?")["response"]
+    assert resp.status == "escalated"
