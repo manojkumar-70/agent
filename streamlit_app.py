@@ -232,7 +232,6 @@ st.markdown("""
     <span class="hbadge">📝 Examinations</span>
     <span class="hbadge">📚 Library</span>
     <span class="hbadge">🎓 Scholarships</span>
-    <span class="hbadge">⚡ Powered by Groq</span>
   </div>
 </div>
 """, unsafe_allow_html=True)
