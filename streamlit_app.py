@@ -178,13 +178,25 @@ with st.sidebar:
         st.rerun()
 
     uploaded = st.file_uploader("Upload PDF / DOCX / TXT", type=["pdf","docx","txt"])
-    if uploaded:
-        dest = DOCUMENTS_DIR / uploaded.name
-        dest.write_bytes(uploaded.read())
-        with st.spinner(f"Indexing {uploaded.name}…"):
-            n = ingest_document(dest)
-        st.success(f"Indexed {n} chunks")
-        st.rerun()
+
+    # Show the outcome of the index run that triggered the last rerun.
+    if st.session_state.get("upload_flash"):
+        st.success(st.session_state.pop("upload_flash"))
+
+    if uploaded is None:
+        # File cleared from the uploader -> allow the same file to be indexed again.
+        st.session_state.pop("uploaded_sig", None)
+    else:
+        data = uploaded.getvalue()  # re-readable; .read() is at EOF on later reruns
+        sig = (uploaded.name, len(data))
+        if sig != st.session_state.get("uploaded_sig"):
+            dest = DOCUMENTS_DIR / uploaded.name
+            dest.write_bytes(data)
+            with st.spinner(f"Indexing {uploaded.name}…"):
+                n = ingest_document(dest)
+            st.session_state["uploaded_sig"] = sig
+            st.session_state["upload_flash"] = f"Indexed {n} chunks from {uploaded.name}"
+            st.rerun()
 
     st.markdown("---")
     st.markdown("#### 🧪 Try a demo question")
