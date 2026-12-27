@@ -1,0 +1,24 @@
+# Secrets / local config
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Rebuildable local data
+data/vectorstore/
+data/helpdesk.db
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
