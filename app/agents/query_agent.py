@@ -12,7 +12,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.models import QueryAnalysis, QueryEntities, HelpdeskState
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import DemoLLM, LLMProviderError, get_llm
 
 logger = logging.getLogger(__name__)
 
@@ -107,9 +107,26 @@ def _rule_based_classify(question: str) -> dict[str, Any]:
 
     stop = {"what","is","are","the","for","can","does","will","how","when",
             "where","which","who","do","a","an","my","me","i","if","it",
-            "in","of","to","and","or","want","need","know","about","please"}
+            "in","of","to","and","or","want","need","know","about","please","tell"}
     keywords = [w for w in re.findall(r'\b[a-z]{3,}\b', q) if w not in stop]
     normalized = " ".join(dict.fromkeys(keywords))[:200]
+
+    # Detect genuinely ambiguous / underspecified policy questions
+    clarification_required = False
+    clarification_question = None
+    if re.fullmatch(r"\s*(?:am i eligible|is it allowed|can i apply|what is the policy|tell me about policy)\s*\??\s*", q):
+        is_policy_related = True
+        clarification_required = True
+        clarification_question = (
+            "Which policy area are you asking about (Attendance, Examinations, "
+            "Library, or Scholarships), and what specific detail do you need?"
+        )
+    elif is_policy_related and len(keywords) <= 1 and category in ("Attendance", "Examinations", "Library", "Scholarships"):
+        clarification_required = True
+        clarification_question = (
+            f"Could you clarify what specific {category.lower()} rule you want to check "
+            "(e.g., minimum requirement, fee/fine, deadline, or eligibility criteria)?"
+        )
 
     return {
         "category": category,
@@ -122,8 +139,8 @@ def _rule_based_classify(question: str) -> dict[str, Any]:
             "scholarship_category": None,
             "subject": None,
         },
-        "clarification_required": False,
-        "clarification_question": None,
+        "clarification_required": clarification_required,
+        "clarification_question": clarification_question,
         "normalized_query": normalized or question[:150],
     }
 
@@ -149,17 +166,22 @@ def query_agent_node(state: dict) -> dict:
 
     llm = get_llm(temperature=0)
 
-    try:
-        messages = [
-            SystemMessage(content=SYSTEM_PROMPT),
-            HumanMessage(content=f"Student question: {question}"),
-        ]
-        response = llm.invoke(messages)
-        raw = response.content if hasattr(response, "content") else str(response)
-        data = _parse_llm_json(raw, question)
-    except Exception as e:
-        logger.warning("LLM call failed (%s); using rule-based.", e)
+    if isinstance(llm, DemoLLM):
         data = _rule_based_classify(question)
+    else:
+        try:
+            messages = [
+                SystemMessage(content=SYSTEM_PROMPT),
+                HumanMessage(content=f"Student question: {question}"),
+            ]
+            response = llm.invoke(messages)
+            raw = response.content if hasattr(response, "content") else str(response)
+            data = _parse_llm_json(raw, question)
+        except LLMProviderError:
+            raise
+        except Exception as e:
+            logger.warning("LLM call failed (%s); using rule-based.", e)
+            data = _rule_based_classify(question)
 
     entities = QueryEntities(
         semester=data["entities"].get("semester"),

@@ -28,7 +28,7 @@ from app.core.config import (
     RETRIEVAL_TOP_K,
 )
 from app.core.document_processor import infer_date_from_name
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import DemoLLM, LLMProviderError, get_llm
 from app.core.models import (
     CitationCheck,
     ClaimResult,
@@ -298,6 +298,8 @@ def _llm_verify(
             SystemMessage(content=VERIFY_SYSTEM),
             HumanMessage(content=user),
         ])
+    except LLMProviderError:
+        raise
     except Exception as e:  # LLM failure -> heuristic fallback
         logger.warning("Verification LLM failed (%s); using deterministic checks.", e)
         return None
@@ -366,7 +368,8 @@ def _heuristic_claims(answer: str, chunks: list[DocumentChunk]) -> list[ClaimRes
             })
 
     metadata_numbers = _doc_metadata_numbers(chunks)
-    for raw_sentence in _SENT_SPLIT.split(_normalize_text(answer).strip()):
+    clean_answer = re.sub(r"^\s*\[Offline Extractive Answer\]\s*", "", answer or "", flags=re.IGNORECASE)
+    for raw_sentence in _SENT_SPLIT.split(_normalize_text(clean_answer).strip()):
         sentence = re.sub(r"^[\s>*\-•\d.)]+", "", raw_sentence).strip()
         if len(sentence) < 18 or sentence.endswith("?"):
             continue
@@ -590,9 +593,10 @@ def verify_answer(
         )
 
     # ── Extract + judge claims (LLM with deterministic fallback) ─────────
+    is_demo = isinstance(llm, DemoLLM)
     parsed = (
         _llm_verify(llm, answer, chunks, resolved_conflicts=resolved_conflicts)
-        if llm is not None else None
+        if llm is not None and not is_demo else None
     )
     if parsed is not None:
         claims, llm_conflicts = parsed
@@ -690,6 +694,7 @@ def _apply_unverified(
     ver.requires_human_review = False
     if notes:
         ver.notes = notes
+        response.reviewer_notes = notes
     response.final_answer = SAFE_FALLBACK
     response.status = "escalated"
     response.confidence = 0.0
@@ -769,6 +774,7 @@ def verification_agent_node(state: dict) -> dict:
 
     if conflict_descs:
         checks = _check_citations(response.citations, draft.retrieved_chunks)
+        conflict_note = "Conflicting official provisions detected — escalated for human review."
         res = VerificationResult(
             status=VerificationStatus.CONFLICTING,
             confidence=0.0,
@@ -776,13 +782,15 @@ def verification_agent_node(state: dict) -> dict:
             fabricated_citations=[c.citation for c in checks if not c.valid],
             conflicts=conflict_descs,
             resolved_conflicts=resolved_conflicts,
-            notes="Conflicting official provisions detected — escalated for human review.",
+            notes=conflict_note,
             attempts=attempts,
             requires_human_review=True,
         )
         response.verification = res
         response.human_review_required = True
         response.status = "conflict"
+        response.confidence = 0.0
+        response.reviewer_notes = conflict_note
         response.escalation_target = response.escalation_target or _escalation_targets(analysis.category)
         return {"response": response, "verification": res, "verification_attempts": attempts}
 

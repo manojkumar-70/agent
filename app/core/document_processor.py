@@ -29,7 +29,11 @@ class LocalEmbeddingFunction(chromadb.EmbeddingFunction):
     def __init__(self, model_name: str = EMBEDDING_MODEL):
         from sentence_transformers import SentenceTransformer
         logger.info("Loading embedding model: %s", model_name)
+        self._model_name = model_name
         self._model = SentenceTransformer(model_name)
+
+    def name(self) -> str:
+        return f"sentence-transformers:{self._model_name}"
 
     def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
         embeddings = self._model.encode(input, show_progress_bar=False)
@@ -219,22 +223,57 @@ def derive_document_dates(
 # ─── Text extraction ──────────────────────────────────────────────────────────
 
 def extract_text_pdf(path: Path) -> list[dict]:
-    """Return list of {page, text} dicts."""
+    """Return list of {page, text} dicts including extracted tables when available."""
     import pymupdf  # fitz
     doc = pymupdf.open(str(path))
     pages = []
     for i, page in enumerate(doc, start=1):
+        parts: list[str] = []
         text = page.get_text("text").strip()
         if text:
-            pages.append({"page": i, "text": text})
+            parts.append(text)
+        # Extract structured tables into pipe-delimited rows when supported
+        if hasattr(page, "find_tables"):
+            try:
+                tbls = page.find_tables()
+                for tbl in getattr(tbls, "tables", []) or []:
+                    rows = tbl.extract() or []
+                    rendered = [
+                        " | ".join(str(cell or "").strip() for cell in row)
+                        for row in rows
+                        if any(str(cell or "").strip() for cell in row)
+                    ]
+                    if rendered:
+                        parts.append("\n".join(rendered))
+            except Exception as exc:
+                logger.debug("PDF table extraction skipped on %s p.%d: %s", path.name, i, exc)
+        combined = "\n\n".join(parts).strip()
+        if combined:
+            pages.append({"page": i, "text": combined})
     doc.close()
     return pages
 
 
 def extract_text_docx(path: Path) -> list[dict]:
+    """Extract paragraphs, headings, and tables from a DOCX file."""
     from docx import Document
     doc = Document(str(path))
-    full = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+    blocks: list[str] = []
+    for p in doc.paragraphs:
+        txt = p.text.strip()
+        if not txt:
+            continue
+        style_name = getattr(getattr(p, "style", None), "name", "") or ""
+        if "heading" in style_name.lower():
+            blocks.append(f"## {txt}")
+        else:
+            blocks.append(txt)
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            if any(cells):
+                blocks.append(" | ".join(cells))
+    full = "\n".join(blocks)
     return [{"page": None, "text": full}]
 
 
@@ -279,34 +318,150 @@ def _chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OV
     return [c.strip() for c in chunks if c.strip()]
 
 
+# ─── Section / metadata inference ─────────────────────────────────────────────
+
+_SECTION_RE = re.compile(
+    r"^(?:##\s+(.+)|(?:section\s+)?(\d+(?:\.\d+)*)(?:\s*[.:)\-]\s+|\s+)([A-Z][^\n]{2,80}))$",
+    re.IGNORECASE,
+)
+
+
+def _infer_metadata(path: Path, sample_text: str) -> dict[str, str]:
+    """Infer department, doc_type, academic_year, and policy category from filename & text."""
+    name_low = path.stem.lower()
+    text_low = (sample_text or "")[:3000].lower()
+
+    if "circular" in name_low:
+        doc_type = "circular"
+    elif "notice" in name_low:
+        doc_type = "notice"
+    elif "handbook" in name_low:
+        doc_type = "handbook"
+    elif "regulation" in name_low:
+        doc_type = "regulation"
+    elif "report" in name_low:
+        doc_type = "report"
+    else:
+        doc_type = "policy"
+
+    yr = re.search(r"(20\d{2})\s*[_-]\s*(\d{2,4})", path.stem)
+    if yr:
+        academic_year = f"{yr.group(1)}-{yr.group(2)[-2:]}"
+    else:
+        y_single = re.search(r"(20\d{2})", path.stem)
+        academic_year = y_single.group(1) if y_single else ""
+
+    combined = f"{name_low} {text_low}"
+    category = "General"
+    department = "General"
+    for cat, dept, kws in (
+        ("Attendance", "Academics", ("attendance", "condonation", "shortage")),
+        ("Library", "Library", ("library", "overdue", "borrowing", "textbook")),
+        ("Examinations", "Examinations", ("examination", "supplementary", "revaluation", "hall ticket")),
+        ("Scholarships", "Welfare", ("scholarship", "stipend", "merit aid", "fee concession")),
+    ):
+        if any(kw in combined for kw in kws):
+            category, department = cat, dept
+            break
+
+    return {
+        "department": department,
+        "doc_type": doc_type,
+        "academic_year": academic_year,
+        "category": category,
+    }
+
+
+def _chunk_text_with_sections(
+    text: str,
+    chunk_size: int = CHUNK_SIZE,
+    overlap: int = CHUNK_OVERLAP,
+) -> list[dict[str, str]]:
+    """Context-aware chunking preserving active headings/numbered policy sections."""
+    lines = (text or "").splitlines()
+    blocks: list[tuple[str, str]] = []
+    current_section = ""
+    buf: list[str] = []
+
+    def _flush() -> None:
+        body = "\n".join(buf).strip()
+        if body:
+            blocks.append((current_section, body))
+        buf.clear()
+
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln:
+            buf.append("")
+            continue
+        m = _SECTION_RE.match(ln)
+        if m:
+            _flush()
+            current_section = (m.group(1) or f"{m.group(2)} {m.group(3)}").strip()
+            buf.append(ln.lstrip("# ").strip())
+        else:
+            buf.append(ln)
+    _flush()
+
+    out: list[dict[str, str]] = []
+    for sec, body in blocks:
+        for ch in _chunk_text(body, chunk_size=chunk_size, overlap=overlap):
+            out.append({"section": sec, "text": ch})
+    return out
+
+
 # ─── Ingest ───────────────────────────────────────────────────────────────────
 
 def _doc_id(path: Path) -> str:
     return hashlib.md5(path.name.encode()).hexdigest()[:12]
 
 
-def ingest_document(path: Path, pub_date: str = "", effective_date: str = "") -> int:
-    """Chunk and upsert one document. Returns number of chunks added."""
+def ingest_document(
+    path: Path,
+    pub_date: str = "",
+    effective_date: str = "",
+    department: str = "",
+    doc_type: str = "",
+    academic_year: str = "",
+    category: str = "",
+) -> int:
+    """Chunk and upsert one document (cleaning stale chunks first). Returns chunks added."""
     collection = get_collection()
     pages = extract_text(path)
     doc_id = _doc_id(path)
     doc_pub_date, doc_effective_date = derive_document_dates(
         path, pages, pub_date, effective_date
     )
-    ids, texts, metas = [], [], []
+    sample_text = " ".join(str(p.get("text") or "") for p in pages[:2])
+    inferred = _infer_metadata(path, sample_text)
 
+    ids, texts, metas = [], [], []
+    global_idx = 0
     for page_info in pages:
-        for idx, chunk in enumerate(_chunk_text(page_info["text"])):
-            chunk_id = f"{doc_id}_p{page_info['page']}_c{idx}"
+        for ch in _chunk_text_with_sections(page_info["text"]):
+            chunk_id = f"{doc_id}_p{page_info['page']}_c{global_idx}"
             ids.append(chunk_id)
-            texts.append(chunk)
+            texts.append(ch["text"])
             metas.append({
                 "doc_id": doc_id,
                 "doc_name": path.name,
                 "page": str(page_info["page"] or ""),
+                "section": ch["section"],
+                "chunk_index": global_idx,
                 "pub_date": doc_pub_date,
                 "effective_date": doc_effective_date,
+                "department": department or inferred["department"],
+                "doc_type": doc_type or inferred["doc_type"],
+                "academic_year": academic_year or inferred["academic_year"],
+                "category": category or inferred["category"],
             })
+            global_idx += 1
+
+    # Remove stale chunks from any previous version of this document before upserting
+    try:
+        collection.delete(where={"doc_id": doc_id})
+    except Exception as exc:
+        logger.debug("No existing chunks deleted for %s: %s", path.name, exc)
 
     if ids:
         collection.upsert(ids=ids, documents=texts, metadatas=metas)
@@ -349,16 +504,113 @@ def retrieve(query: str, k: int = RETRIEVAL_K) -> list[dict]:
             "doc_id": meta.get("doc_id", ""),
             "doc_name": doc_name,
             "page": meta.get("page", ""),
-            # Older indexes predate date extraction; infer from filename.
+            "section": meta.get("section", ""),
+            "chunk_index": meta.get("chunk_index"),
             "pub_date": meta.get("pub_date", "") or infer_date_from_name(doc_name),
             "effective_date": meta.get("effective_date", ""),
+            "department": meta.get("department", ""),
+            "doc_type": meta.get("doc_type", ""),
+            "academic_year": meta.get("academic_year", ""),
+            "category": meta.get("category", ""),
             "relevance_score": round(1 - dist, 4),
         })
     return chunks
 
 
+def keyword_retrieve(query: str, k: int = RETRIEVAL_K) -> list[dict]:
+    """Return top-k document chunks ranked by keyword/stemmed lexical overlap."""
+    from app.core.extractive_qa import keyword_score, stemmed_set, tokenize
+
+    collection = get_collection()
+    if collection.count() == 0:
+        return []
+
+    q_tokens = tokenize(query, drop_stopwords=True)
+    q_stems = stemmed_set(query)
+    if not q_stems:
+        return []
+
+    data = collection.get(include=["documents", "metadatas"])
+    docs = data.get("documents") or []
+    metas = data.get("metadatas") or []
+
+    scored: list[dict] = []
+    for text, meta in zip(docs, metas):
+        score = keyword_score(q_tokens, q_stems, text or "")
+        if score <= 0.0:
+            continue
+        meta = meta or {}
+        doc_name = meta.get("doc_name", "")
+        scored.append({
+            "text": text,
+            "doc_id": meta.get("doc_id", ""),
+            "doc_name": doc_name,
+            "page": meta.get("page", ""),
+            "pub_date": meta.get("pub_date", "") or infer_date_from_name(doc_name),
+            "effective_date": meta.get("effective_date", ""),
+            "relevance_score": round(score, 4),
+        })
+
+    scored.sort(key=lambda x: x["relevance_score"], reverse=True)
+    return scored[:k]
+
+
+def _get_raw_collection() -> chromadb.Collection:
+    """Open collection without loading the sentence-transformers model (fast for count/read)."""
+    return _get_client().get_or_create_collection(name=COLLECTION_NAME)
+
+
+def get_all_chunks() -> list[dict]:
+    """Return all indexed chunks with full metadata."""
+    collection = _get_raw_collection()
+    if collection.count() == 0:
+        return []
+    data = collection.get(include=["documents", "metadatas"])
+    docs = data.get("documents") or []
+    metas = data.get("metadatas") or []
+    out: list[dict] = []
+    for text, meta in zip(docs, metas):
+        meta = meta or {}
+        doc_name = meta.get("doc_name", "")
+        out.append({
+            "text": text,
+            "doc_id": meta.get("doc_id", ""),
+            "doc_name": doc_name,
+            "page": meta.get("page", ""),
+            "section": meta.get("section", ""),
+            "chunk_index": meta.get("chunk_index"),
+            "pub_date": meta.get("pub_date", "") or infer_date_from_name(doc_name),
+            "effective_date": meta.get("effective_date", ""),
+            "department": meta.get("department", ""),
+            "doc_type": meta.get("doc_type", ""),
+            "academic_year": meta.get("academic_year", ""),
+            "category": meta.get("category", ""),
+            "relevance_score": 0.0,
+        })
+    return out
+
+
+def hybrid_retrieve(
+    query: str,
+    k: int = RETRIEVAL_K,
+    filters: Optional[dict[str, str]] = None,
+    expand_context: bool = False,
+) -> list[dict]:
+    """Run hybrid semantic (ChromaDB) + BM25 + RRF + dedup + reranking retrieval."""
+    from app.core.hybrid_retriever import hybrid_search
+
+    return hybrid_search(
+        query,
+        semantic_fn=lambda q, top_k: retrieve(q, k=top_k),
+        all_chunks=get_all_chunks(),
+        k=k,
+        filters=filters,
+        expand_context=expand_context,
+    )
+
+
 def document_count() -> int:
     try:
-        return get_collection().count()
+        return _get_raw_collection().count()
     except Exception:
         return 0

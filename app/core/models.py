@@ -38,6 +38,10 @@ class DocumentChunk(BaseModel):
     text: str
     pub_date: Optional[str] = None
     effective_date: Optional[str] = None
+    department: Optional[str] = None
+    doc_type: Optional[str] = None
+    academic_year: Optional[str] = None
+    category: Optional[str] = None
     relevance_score: float = 0.0
 
 
@@ -60,6 +64,8 @@ class PolicyDraft(BaseModel):
     retrieved_chunks: list[DocumentChunk]
     draft_answer: str
     citations: list[str]
+    applicable_sections: list[str] = Field(default_factory=list)
+    academic_years: list[str] = Field(default_factory=list)
     conflicts: list[Conflict] = Field(default_factory=list)
     has_conflict: bool = False
     is_answerable: bool = True
@@ -95,6 +101,7 @@ class CitationCheck(BaseModel):
 class VerificationResult(BaseModel):
     status: VerificationStatus
     confidence: float = 0.0
+    confidence_basis: str = "evidence_score (not a calibrated probability)"
     claims: list[ClaimResult] = Field(default_factory=list)
     unsupported_claims: list[str] = Field(default_factory=list)
     citation_checks: list[CitationCheck] = Field(default_factory=list)
@@ -114,7 +121,10 @@ class ReviewedResponse(BaseModel):
     final_answer: str
     status: str            # answered | conflict | escalated | needs_clarification
     confidence: float
+    confidence_basis: str = "evidence_score (not a calibrated probability)"
     reviewer_notes: str
+    applicability_notes: str = ""
+    exceptions_noted: list[str] = Field(default_factory=list)
     citations: list[str]
     conflict_resolution: Optional[str] = None
     escalation_target: Optional[str] = None

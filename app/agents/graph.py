@@ -68,7 +68,10 @@ _graph = None
 
 
 def get_graph():
-    return build_graph()
+    global _graph
+    if _graph is None:
+        _graph = build_graph()
+    return _graph
 
 
 def run_helpdesk(question: str) -> dict:

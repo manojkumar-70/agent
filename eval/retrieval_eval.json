@@ -1,0 +1,58 @@
+[
+  {
+    "id": "att_min",
+    "query": "What is the minimum attendance required for semester exams?",
+    "category": "Attendance",
+    "relevant_doc": "Academic_Handbook_2025.txt",
+    "relevant_contains": "75% attendance"
+  },
+  {
+    "id": "att_condon",
+    "query": "What is the medical condonation limit for attendance shortage?",
+    "category": "Attendance",
+    "relevant_doc": "Academic_Handbook_2025.txt",
+    "relevant_contains": "65% and 75%"
+  },
+  {
+    "id": "lib_fine",
+    "query": "How much is the overdue library book fine per day?",
+    "category": "Library",
+    "relevant_doc": "Library_Policy_2025.txt",
+    "relevant_contains": "Rs 5 per day"
+  },
+  {
+    "id": "lib_loan",
+    "query": "How many days can students borrow a textbook?",
+    "category": "Library",
+    "relevant_doc": "Library_Policy_2025.txt",
+    "relevant_contains": "14 days"
+  },
+  {
+    "id": "exam_supp",
+    "query": "Can I write a backlog supplementary exam if I fail two subjects?",
+    "category": "Examinations",
+    "relevant_doc": "Exam_Regulations_2025.txt",
+    "relevant_contains": "three subjects"
+  },
+  {
+    "id": "exam_reval",
+    "query": "What is the revaluation fee for an answer script?",
+    "category": "Examinations",
+    "relevant_doc": "Exam_Regulations_2025.txt",
+    "relevant_contains": "Rs 500"
+  },
+  {
+    "id": "sch_merit",
+    "query": "Who qualifies for the merit scholarship and what CGPA is needed?",
+    "category": "Scholarships",
+    "relevant_doc": "Scholarship_Circular_2026.txt",
+    "relevant_contains": "8.5"
+  },
+  {
+    "id": "sch_deadline",
+    "query": "When is the last date to apply for scholarship aid?",
+    "category": "Scholarships",
+    "relevant_doc": "Scholarship_Circular_2026.txt",
+    "relevant_contains": "20 October 2026"
+  }
+]

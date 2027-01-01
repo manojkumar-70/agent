@@ -14,8 +14,12 @@ from app.core.models import (
     QueryAnalysis, PolicyDraft, DocumentChunk, Conflict,
 )
 from app.core.config import RELEVANCE_THRESHOLD, RETRIEVAL_K, RETRIEVAL_TOP_K
-from app.core.document_processor import retrieve, parse_date, infer_date_from_name
-from app.core.llm_provider import get_llm
+from app.core.document_processor import retrieve, keyword_retrieve, parse_date, infer_date_from_name
+from app.core.extractive_qa import generate_extractive_answer
+from app.core.llm_provider import DemoLLM, LLMProviderError, get_llm
+
+_ORIG_RETRIEVE = retrieve
+_ORIG_KEYWORD_RETRIEVE = keyword_retrieve
 
 logger = logging.getLogger(__name__)
 
@@ -135,9 +139,14 @@ def _to_document_chunk(c: dict) -> DocumentChunk:
         doc_id=str(c.get("doc_id", "")),
         doc_name=str(c.get("doc_name", "")),
         page=int(page_raw) if page_raw.isdigit() else None,
+        section=str(c.get("section", "") or "") or None,
         text=str(c.get("text", "")),
         pub_date=str(c.get("pub_date", "") or ""),
         effective_date=str(c.get("effective_date", "") or ""),
+        department=str(c.get("department", "") or "") or None,
+        doc_type=str(c.get("doc_type", "") or "") or None,
+        academic_year=str(c.get("academic_year", "") or "") or None,
+        category=str(c.get("category", "") or "") or None,
         relevance_score=float(c.get("relevance_score", 0.0) or 0.0),
     )
 
@@ -159,7 +168,7 @@ def _retrieval_queries(analysis: QueryAnalysis) -> list[str]:
     return queries
 
 
-def retrieve_queries(queries: list[str], k: int = RETRIEVAL_K) -> list[dict]:
+def retrieve_queries(queries: list[str], k: int = RETRIEVAL_K, *, include_keyword: bool = False) -> list[dict]:
     """Retrieve for several query variants, dedupe and keep the best score."""
     merged: dict[tuple, dict] = {}
     seen_queries: set[str] = set()
@@ -168,7 +177,15 @@ def retrieve_queries(queries: list[str], k: int = RETRIEVAL_K) -> list[dict]:
         if not q or q.lower() in seen_queries:
             continue
         seen_queries.add(q.lower())
-        for c in retrieve(q, k=k):
+        candidates = list(retrieve(q, k=k))
+        if include_keyword and (
+            retrieve is _ORIG_RETRIEVE or keyword_retrieve is not _ORIG_KEYWORD_RETRIEVE
+        ):
+            try:
+                candidates.extend(keyword_retrieve(q, k=k))
+            except Exception as exc:
+                logger.debug("Keyword retrieval skipped (%s).", exc)
+        for c in candidates:
             key = (
                 c.get("doc_id", ""),
                 str(c.get("page", "")),
@@ -219,12 +236,38 @@ def policy_agent_node(state: dict) -> dict:
         logger.info("[PolicyAgent] → not answerable (off-topic question)")
         return {"policy_draft": draft}
 
+    # ── Ambiguous questions request clarification before retrieval ────────
+    if analysis.clarification_required and analysis.clarification_question:
+        draft = PolicyDraft(
+            query_analysis=analysis,
+            retrieved_chunks=[],
+            draft_answer=analysis.clarification_question,
+            citations=[],
+            is_answerable=True,
+        )
+        logger.info("[PolicyAgent] → clarification requested")
+        return {"policy_draft": draft}
+
     # ── Retrieve using several query variants for broader recall ─────────
-    chunks_raw = retrieve_queries(_retrieval_queries(analysis))
+    from app.core import llm_provider as _lp
+    is_offline = (_lp.LLM_PROVIDER or "").strip().lower() == "demo"
+    chunks_raw = retrieve_queries(_retrieval_queries(analysis), include_keyword=is_offline)
+    # Exclude student/project reports from official policy lookups unless explicitly asked
+    _q_low = (analysis.original_query or "").lower()
+    if "report" not in _q_low and "project" not in _q_low:
+        _official = [
+            c for c in chunks_raw
+            if str(c.get("doc_type") or "").lower() != "report"
+            and "report" not in str(c.get("doc_name") or "").lower()
+        ]
+        if _official:
+            chunks_raw = _official
     top_chunks = chunks_raw[:RETRIEVAL_TOP_K]
 
     # ── Map to Pydantic models ─────────────────────────────────────────────
     doc_chunks = [_to_document_chunk(c) for c in top_chunks]
+    applicable_sections = list(dict.fromkeys(c.section for c in doc_chunks if c.section))
+    academic_years = list(dict.fromkeys(c.academic_year for c in doc_chunks if c.academic_year))
 
     # ── Check answerability ───────────────────────────────────────────────
     if not doc_chunks or max(c.relevance_score for c in doc_chunks) < RELEVANCE_THRESHOLD:
@@ -243,9 +286,43 @@ def policy_agent_node(state: dict) -> dict:
         logger.info("[PolicyAgent] → not answerable (low relevance)")
         return {"policy_draft": draft}
 
-    # ── Draft answer via LLM ──────────────────────────────────────────────
+    # ── Draft answer via offline extractive engine or configured LLM ──────
     context = _build_context(top_chunks)
     llm = get_llm(temperature=0.1)
+
+    if isinstance(llm, DemoLLM):
+        ext = generate_extractive_answer(analysis.original_query, top_chunks)
+        conflicts = _detect_conflicts(top_chunks)
+        has_conflict = any(not cf.resolved for cf in conflicts)
+        if not ext["sufficient_evidence"]:
+            draft = PolicyDraft(
+                query_analysis=analysis,
+                retrieved_chunks=doc_chunks,
+                draft_answer=ext["answer"],
+                citations=[],
+                conflicts=conflicts,
+                has_conflict=has_conflict,
+                is_answerable=False,
+                unanswerable_reason=ext["answer"],
+            )
+            logger.info("[PolicyAgent] → insufficient evidence (offline extractive)")
+            return {"policy_draft": draft}
+        draft = PolicyDraft(
+            query_analysis=analysis,
+            retrieved_chunks=doc_chunks,
+            draft_answer=ext["answer"],
+            citations=ext["citations"],
+            applicable_sections=applicable_sections,
+            academic_years=academic_years,
+            conflicts=conflicts,
+            has_conflict=has_conflict,
+            is_answerable=True,
+        )
+        logger.info(
+            "[PolicyAgent] → %d chunks, %d citations, offline extractive",
+            len(doc_chunks), len(ext["citations"]),
+        )
+        return {"policy_draft": draft}
 
     try:
         messages = [
@@ -259,15 +336,22 @@ def policy_agent_node(state: dict) -> dict:
         ]
         resp = llm.invoke(messages)
         draft_text = resp.content if hasattr(resp, "content") else str(resp)
+    except LLMProviderError:
+        raise
     except Exception as e:
         logger.warning("LLM draft failed (%s); using context directly.", e)
         draft_text = f"Based on the retrieved documents:\n\n{context[:1200]}"
 
-    # ── Extract citations from LLM output ────────────────────────────────
+    # ── Extract citations from LLM output (drop any fabricated sources) ───
+    valid_doc_names = {c.doc_name.lower() for c in doc_chunks if c.doc_name}
     citation_match = re.search(r'CITATIONS?\s*:?\s*\[(.+?)\]', draft_text, re.DOTALL | re.IGNORECASE)
     if citation_match:
         raw_cit = citation_match.group(1)
-        citations = [c.strip().strip('"\'') for c in re.split(r'[,\n]', raw_cit) if c.strip()]
+        parsed_cits = [c.strip().strip('"\'') for c in re.split(r'[,\n]', raw_cit) if c.strip()]
+        citations = [
+            c for c in parsed_cits
+            if any(vd in c.lower() or c.lower().split(",")[0].strip() in vd for vd in valid_doc_names)
+        ]
         draft_text = draft_text[:citation_match.start()].strip()
     else:
         citations = list({c.doc_name for c in doc_chunks})
@@ -282,6 +366,8 @@ def policy_agent_node(state: dict) -> dict:
         retrieved_chunks=doc_chunks,
         draft_answer=draft_text,
         citations=citations,
+        applicable_sections=applicable_sections,
+        academic_years=academic_years,
         conflicts=conflicts,
         has_conflict=has_conflict,
         is_answerable=True,

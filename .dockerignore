@@ -1,0 +1,13 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.env
+data/vectorstore
+data/helpdesk.db
+data/helpdesk.db-*
+docs
+eval
+tests

@@ -10,7 +10,7 @@ import re
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from app.core.models import PolicyDraft, ReviewedResponse
-from app.core.llm_provider import get_llm
+from app.core.llm_provider import DemoLLM, LLMProviderError, get_llm
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +76,55 @@ def _parse_review(text: str) -> dict:
     return result
 
 
+def _extract_exceptions(chunks) -> list[str]:
+    """Identify policy exception/condonation clauses in retrieved chunks."""
+    exc_re = re.compile(
+        r"\b(?:except|unless|condonation|medical|exemption|subject to|provided that|waiver)\b",
+        re.IGNORECASE,
+    )
+    found: list[str] = []
+    seen: set[str] = set()
+    for c in chunks[:5]:
+        for sent in re.split(r"(?<=[.!?])\s+|\n+", str(c.text or "")):
+            s = sent.strip()
+            if 20 <= len(s) <= 220 and exc_re.search(s):
+                low = s.lower()
+                if low not in seen:
+                    seen.add(low)
+                    found.append(s)
+                    if len(found) >= 3:
+                        return found
+    return found
+
+
+def _build_applicability_notes(analysis, draft: PolicyDraft) -> str:
+    years = sorted(set(draft.academic_years or [c.academic_year for c in draft.retrieved_chunks if c.academic_year]))
+    if not years:
+        return ""
+    notes = f"Applicable academic year(s) in retrieved sources: {', '.join(years)}."
+    asked_year = re.search(r"\b(20\d{2})\b", analysis.original_query or "")
+    if asked_year and not any(asked_year.group(1) in y for y in years):
+        notes += f" Note: your question mentions {asked_year.group(1)}, which does not match the retrieved document year(s)."
+    return notes
+
+
 def review_agent_node(state: dict) -> dict:
     draft: PolicyDraft = state["policy_draft"]
     analysis = draft.query_analysis
     logger.info("[ReviewAgent] Reviewing draft for: %s", analysis.original_query[:60])
+
+    # ── Request clarification immediately if query is ambiguous ───────────
+    if analysis.clarification_required and analysis.clarification_question:
+        response = ReviewedResponse(
+            policy_draft=draft,
+            final_answer=analysis.clarification_question,
+            status="needs_clarification",
+            confidence=0.0,
+            reviewer_notes="Clarification requested before policy lookup.",
+            citations=[],
+        )
+        logger.info("[ReviewAgent] → NEEDS_CLARIFICATION")
+        return {"response": response}
 
     # ── Escalate immediately if not answerable ────────────────────────────
     if not draft.is_answerable:
@@ -124,27 +169,49 @@ def review_agent_node(state: dict) -> dict:
         )
 
     llm = get_llm(temperature=0)
-    try:
-        messages = [
-            SystemMessage(content=REVIEW_SYSTEM),
-            HumanMessage(content=(
-                f"Student question: {analysis.original_query}\n\n"
-                f"Draft answer:\n{draft.draft_answer}\n\n"
-                f"Source passages:\n{evidence}"
-                f"{conflict_note}"
-            )),
-        ]
-        resp = llm.invoke(messages)
-        raw = resp.content if hasattr(resp, "content") else str(resp)
-        review = _parse_review(raw)
-    except Exception as e:
-        logger.warning("Review LLM failed (%s); auto-approving draft.", e)
+    if isinstance(llm, DemoLLM):
+        top_score = max((c.relevance_score for c in draft.retrieved_chunks), default=0.0)
+        if unresolved_conflicts:
+            verdict = "conflict"
+            conf = round(min(0.65, max(0.2, top_score)), 2)
+            notes = "Offline extractive review: unresolved conflict detected across retrieved documents."
+        else:
+            verdict = "supported"
+            conf = round(min(0.95, max(0.25, top_score)), 2)
+            notes = (
+                "Offline extractive review: verbatim sentences pulled from retrieved passages "
+                "(awaiting deterministic claim verification)."
+            )
         review = {
-            "verdict": "supported",
-            "confidence": 0.75,
-            "reviewer_notes": "Auto-approved (LLM unavailable).",
+            "verdict": verdict,
+            "confidence": conf,
+            "reviewer_notes": notes,
             "final_answer": draft.draft_answer,
         }
+    else:
+        try:
+            messages = [
+                SystemMessage(content=REVIEW_SYSTEM),
+                HumanMessage(content=(
+                    f"Student question: {analysis.original_query}\n\n"
+                    f"Draft answer:\n{draft.draft_answer}\n\n"
+                    f"Source passages:\n{evidence}"
+                    f"{conflict_note}"
+                )),
+            ]
+            resp = llm.invoke(messages)
+            raw = resp.content if hasattr(resp, "content") else str(resp)
+            review = _parse_review(raw)
+        except LLMProviderError:
+            raise
+        except Exception as e:
+            logger.warning("Review LLM failed (%s); auto-approving draft.", e)
+            review = {
+                "verdict": "supported",
+                "confidence": 0.75,
+                "reviewer_notes": "Auto-approved (LLM unavailable).",
+                "final_answer": draft.draft_answer,
+            }
 
     # ── Map verdict to status ─────────────────────────────────────────────
     verdict = review["verdict"]
@@ -183,12 +250,17 @@ def review_agent_node(state: dict) -> dict:
     if status == "needs_clarification" and analysis.clarification_question:
         final_answer += f"\n\n*{analysis.clarification_question}*"
 
+    exceptions_noted = _extract_exceptions(draft.retrieved_chunks)
+    applicability_notes = _build_applicability_notes(analysis, draft)
+
     response = ReviewedResponse(
         policy_draft=draft,
         final_answer=final_answer,
         status=status,
         confidence=review["confidence"],
         reviewer_notes=review["reviewer_notes"],
+        applicability_notes=applicability_notes,
+        exceptions_noted=exceptions_noted,
         citations=draft.citations,
         conflict_resolution=conflict_resolution,
         escalation_target=_escalation_targets(analysis.category) if status == "escalated" else None,
